@@ -305,10 +305,12 @@ export const INDUSTRY_PACKS = [
         }
       },
       { type: "ask_question", title: "Ask Budget", config: { body: "What is your approximate Budget range? (Eg: 25L - 50L)", var_name: "budget" } },
-      { type: "ask_question", title: "Ask Site Visit & Name", config: { body: "Please share your Name & Preferred Day for a free Site Visit:", var_name: "name" } },
+      { type: "ask_question", title: "Ask Name", config: { body: "May I know your Name please?", var_name: "name" } },
+      { type: "ask_question", title: "Ask Site Visit Day", config: { body: "Which day works for your free Site Visit? (Eg: Sunday 10 AM)", var_name: "visit_day" } },
       { type: "set_tag", title: "Tag Hot Property Lead", config: { label: "Property Lead", order_status: "Qualify" } },
+      { type: "set_tag", title: "Tag Site Visit Booked", config: { label: "Site Visit Booked" } },
       { type: "webhook_call", title: "Sync to Sales Sheet", config: { url: "" } },
-      { type: "text", title: "Confirm Brochure & Visit", config: { body: "Thank you {{name}}! 🏠 Site Visit slot noted for your {{budget}} budget. Sending Brochure PDF, Layout Map & Google Maps Pin right now!" } },
+      { type: "text", title: "Confirm Brochure & Visit", config: { body: "Thank you {{name}}! 🏠 Your Site Visit is noted for {{visit_day}}. Sending Brochure PDF, Layout Map & Google Maps Pin for your {{budget}} budget right away." } },
       { type: "talk_to_agent", title: "Assign Sales Advisor", config: { body: "" } }
     ]
   }),
