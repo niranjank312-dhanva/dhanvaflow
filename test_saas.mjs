@@ -441,6 +441,11 @@ const delHtml = renderLegalHtml("/bot", "deletion");
 assert(delHtml.includes("User Data Deletion Instructions") && delHtml.includes("priyavisuals2015@gmail.com"));
 assert(APP.includes("whatsapp_business_app_onboarding") && APP.includes("sessionInfoVersion:'3'") && APP.includes("esConnect(true)"));
 const engSrc = fs.readFileSync("engine.js", "utf8");
+assert(engSrc.includes("cod_recoveries") && engSrc.includes("/api/cod/recoveries") && engSrc.includes("/api/leads/site-visits"));
+assert(APP.includes("codRecLoad") && APP.includes("svLoad"));
+const propertyPack = INDUSTRY_PACKS.find(p => p.id === "realestate");
+assert(propertyPack.flow.nodes.some(n => n.config && n.config.var_name === "visit_day"));
+assert(propertyPack.flow.nodes.some(n => n.config && n.config.label === "Site Visit Booked"));
 assert(engSrc.includes("smb_message_echoes") && engSrc.includes("smb_app_state_sync") && engSrc.includes("saveEchoMessage") && engSrc.includes("saveHistoryBatch") && engSrc.includes("is_coexistence"));
 
 // Mock MASTER_DB to test workerDefault.fetch routes: /bot/data-deletion & /bot/wh

@@ -539,6 +539,28 @@ function monthKeyIST() {
   return ist.getUTCFullYear() + "-" + String(ist.getUTCMonth() + 1).padStart(2, "0");
 }
 
+function monthStartIST(monthKey) {
+  const m = /^(\d{4})-(\d{2})$/.exec(String(monthKey || "").trim());
+  if (!m) {
+    const ist = new Date(Date.now() + 5.5 * 3600 * 1000);
+    return Math.floor(Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), 1) / 1000) - 19800;
+  }
+  return Math.floor(Date.UTC(Number(m[1]), Number(m[2]) - 1, 1) / 1000) - 19800;
+}
+
+function nextMonthKey(monthKey) {
+  const m = /^(\d{4})-(\d{2})$/.exec(String(monthKey || "").trim());
+  if (!m) return monthKeyIST();
+  const y = Number(m[1]), mo = Number(m[2]);
+  return mo === 12 ? (y + 1) + "-01" : y + "-" + String(mo + 1).padStart(2, "0");
+}
+
+async function codRecoveryFee(env) {
+  const row = await env.DB.prepare("SELECT v FROM shop_cfg WHERE k='cod_recovery_fee'").first();
+  const value = Number(row && row.v);
+  return row && Number.isFinite(value) ? Math.max(0, value) : 20;
+}
+
 function json(data, status = 200, headers = {}) {
   return new Response(JSON.stringify(data), {
     status,
@@ -725,6 +747,7 @@ async function init(env) {
   const statements = SCHEMA.split(";").map(s => s.trim()).filter(Boolean);
   statements.push("CREATE TABLE IF NOT EXISTS flow_waits (conversation_id INTEGER PRIMARY KEY, flow_id INTEGER NOT NULL, node_key TEXT NOT NULL, var_name TEXT, started_at INTEGER NOT NULL)");
   statements.push("CREATE TABLE IF NOT EXISTS customer_vars (customer_id INTEGER NOT NULL, k TEXT NOT NULL, v TEXT, updated_at INTEGER NOT NULL, PRIMARY KEY(customer_id, k))");
+  statements.push("CREATE TABLE IF NOT EXISTS cod_recoveries (id INTEGER PRIMARY KEY AUTOINCREMENT, pvc_id TEXT NOT NULL, order_no TEXT, amount REAL NOT NULL DEFAULT 0, fee REAL NOT NULL DEFAULT 0, method TEXT NOT NULL DEFAULT 'whatsapp', recovered_at INTEGER NOT NULL, created_at INTEGER NOT NULL, UNIQUE(pvc_id, order_no))");
   await env.DB.batch(statements.map(stmt => env.DB.prepare(stmt)));
   try {
     const cols = (await env.DB.prepare("PRAGMA table_info(messages)").all()).results || [];
@@ -903,6 +926,17 @@ async function init(env) {
     if (spc.length && !spc.some(c => c.name === "event_kind")) await env.DB.prepare("ALTER TABLE shop_products ADD COLUMN event_kind TEXT DEFAULT ''").run();
   } catch (e) {
     console.log("MIGRATION_NOTE_WNUM " + String((e && e.message) || e));
+  }
+  try {
+    const legacyTokens = (await env.DB.prepare("SELECT id,access_token FROM whatsapp_numbers WHERE access_token IS NOT NULL AND access_token<>'' AND access_token NOT LIKE 'enc:v1:%'").all()).results || [];
+    for (const row of legacyTokens) {
+      const encrypted = await encryptSecret(row.access_token, env);
+      if (encrypted !== row.access_token && encrypted.startsWith("enc:v1:")) {
+        await env.DB.prepare("UPDATE whatsapp_numbers SET access_token=? WHERE id=?").bind(encrypted, row.id).run();
+      }
+    }
+  } catch (e) {
+    console.log("SECRET_MIGRATION_ERROR " + String((e && e.message) || e));
   }
   try {
     await env.DB.prepare("INSERT INTO shop_cfg(k,v) SELECT 'wa_number','917010379909' WHERE NOT EXISTS (SELECT 1 FROM shop_cfg WHERE k='wa_number')").run();
@@ -7143,7 +7177,7 @@ async function api(request, env, ctx) {
     };
     const out = [];
     for (const n of nums) {
-      const token = String(n.access_token || (n.access_token_secret && env[n.access_token_secret]) || env.WHATSAPP_ACCESS_TOKEN || "");
+      const token = String(await secretForNumber(n, env) || "");
       const tokenSource = n.access_token ? "saved on this number" : (n.access_token_secret && env[n.access_token_secret] ? "worker secret " + n.access_token_secret : (env.WHATSAPP_ACCESS_TOKEN ? "default worker token" : "NONE"));
       const row = { label: n.label || "", phone_number: n.phone_number || "", phone_number_id: n.phone_number_id || "", waba_id_saved: n.waba_id || "(empty)", token_source: tokenSource, active: n.active };
       if (token && n.phone_number_id) {
@@ -7168,6 +7202,50 @@ async function api(request, env, ctx) {
     const rows = (await env.DB.prepare("SELECT id,payload,created_at FROM webhook_events WHERE payload LIKE '%130429%' ORDER BY id DESC LIMIT 5").all()).results || [];
     const out = rows.map(r => { let p = null; try { p = JSON.parse(r.payload); } catch (e) { p = String(r.payload).slice(0, 4000); } return { webhook_event_id: r.id, received_at_ist: new Date((r.created_at + 19800) * 1000).toISOString().replace("T", " ").slice(0, 19) + " IST", payload: p }; });
     return new Response(JSON.stringify({ count: out.length, note: out.length ? "Copy the payload JSON into the Meta support chat." : "No 130429 webhook found in the saved events (old events may have been cleaned up). Wait for the next 130429 failure, then open this page again.", events: out }, null, 2), { headers: { "content-type": "application/json; charset=utf-8" } });
+  }
+  if (path === "/api/cod/recoveries" && request.method === "GET") {
+    const requestedMonth = String(url.searchParams.get("month") || "").trim();
+    const month = /^\d{4}-(0[1-9]|1[0-2])$/.test(requestedMonth) ? requestedMonth : monthKeyIST();
+    const fee = await codRecoveryFee(env);
+    const rows = (await env.DB.prepare("SELECT * FROM cod_recoveries WHERE recovered_at>=? AND recovered_at<? ORDER BY recovered_at DESC LIMIT 500").bind(monthStartIST(month), monthStartIST(nextMonthKey(month))).all()).results || [];
+    const totals = rows.reduce((acc, row) => {
+      acc.count += 1;
+      acc.amount += Number(row.amount) || 0;
+      acc.fee += Number(row.fee) || 0;
+      return acc;
+    }, { count: 0, amount: 0, fee: 0 });
+    return json({ month, rows, fee_per_order: fee, totals });
+  }
+  if (path === "/api/cod/recoveries" && request.method === "POST") {
+    const b = await body(request);
+    const pvc = String(b.pvc_id || "").trim().toUpperCase().replace(/\s+/g, " ");
+    const orderNo = String(b.order_no || "").trim().slice(0, 120);
+    const amount = Number(b.amount);
+    if (!pvc) return json({ error: "PVC ID is required" }, 400);
+    if (!Number.isFinite(amount) || amount <= 0) return json({ error: "Valid COD amount is required" }, 400);
+    const fee = await codRecoveryFee(env);
+    const t = now();
+    await env.DB.prepare(
+      "INSERT INTO cod_recoveries(pvc_id,order_no,amount,fee,method,recovered_at,created_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(pvc_id,order_no) DO UPDATE SET amount=excluded.amount,fee=excluded.fee,method=excluded.method,recovered_at=excluded.recovered_at"
+    ).bind(pvc, orderNo || null, amount, fee, String(b.method || "whatsapp").trim().slice(0, 40) || "whatsapp", t, t).run();
+    return json({ ok: true, month: monthKeyIST(), fee_per_order: fee });
+  }
+  if ((path === "/api/cod/recoveries" || path.match(/^\/api\/cod\/recoveries\/\d+$/)) && request.method === "DELETE") {
+    const id = Number(url.searchParams.get("id") || path.split("/").pop());
+    if (!id) return json({ error: "Recovery id is required" }, 400);
+    await env.DB.prepare("DELETE FROM cod_recoveries WHERE id=?").bind(id).run();
+    return json({ ok: true });
+  }
+  if (path === "/api/leads/site-visits" && request.method === "GET") {
+    const customers = (await env.DB.prepare("SELECT DISTINCT c.id,c.wa_id,c.name,c.mobile,c.pvc_id,c.updated_at FROM customers c JOIN customer_labels cl ON cl.customer_id=c.id JOIN labels l ON l.id=cl.label_id WHERE l.name IN ('Property Lead','Site Visit Booked') ORDER BY c.updated_at DESC LIMIT 200").all()).results || [];
+    const rows = [];
+    for (const c of customers) {
+      const vars = (await env.DB.prepare("SELECT k,v FROM customer_vars WHERE customer_id=? AND k IN ('name','budget','visit_day')").bind(c.id).all()).results || [];
+      const values = {};
+      for (const v of vars) values[v.k] = v.v;
+      rows.push({ id: c.id, name: values.name || c.name || "", mobile: c.mobile || c.wa_id || "", budget: values.budget || "", visit_day: values.visit_day || "", status: values.visit_day ? "Site Visit Booked" : "Property Lead", updated_at: c.updated_at });
+    }
+    return json({ rows });
   }
   if (path === "/api/cod/billing" && request.method === "GET") {
     const q = String(url.searchParams.get("q") || "").trim().toUpperCase().replace(/\s+/g, "");
@@ -10978,9 +11056,11 @@ async function page(p){
     }).join('')+
     (shown.length?'':'<tr><td colspan="4" class="muted">No automations for this number yet. Create one, or import one.</td></tr>')+
     '</table></div>'+
+    '<div class="panel" style="margin-top:16px"><h3>Site Visit Pipeline (Real Estate)</h3><p class="muted">Property Lead and Site Visit Booked customers from the Real Estate industry flow.</p><button type="button" class="secondary" onclick="svLoad()">Refresh</button><div id="svTbl" style="margin-top:8px"><p class="muted">Loading...</p></div></div>'+
     pvmControlsHtml();
   window.PVM_NUMS=anums;
   pvmAutoLoad();
+  svLoad();
 }else if(p==='broadcast'){
   await broadcastPage(c);
 }else if(p==='templates'){
@@ -11071,8 +11151,10 @@ async function page(p){
         '</div></div>'+
         (BILL.mode==='custom'?'<div style="margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">From <input type="date" id="billFrom" value="'+esc(BILL.from)+'" onchange="billDate()"> To <input type="date" id="billTo" value="'+esc(BILL.to)+'" onchange="billDate()"></div>':'')+
         '<div id="billTbl" style="margin-top:12px"><p class="muted">Loading...</p></div></div>'+
-        '<div class="panel" style="margin-top:16px"><h3>PVC ID Billing Check</h3><p class="muted">Check whether a PVC ID has been billed, in any month.</p><input id="billQ" placeholder="PVC 1111" autocomplete="off"><div id="billCheckResult"></div></div>';
+        '<div class="panel" style="margin-top:16px"><h3>PVC ID Billing Check</h3><p class="muted">Check whether a PVC ID has been billed, in any month.</p><input id="billQ" placeholder="PVC 1111" autocomplete="off"><div id="billCheckResult"></div></div>'+
+        '<div class="panel" style="margin-top:16px"><h3>COD Recovery (RTO Saved)</h3><p class="muted">Record recovered COD orders and track the customer savings and performance fee.</p><div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center"><input id="codRecPvc" placeholder="PVC 1111" style="max-width:160px"><input id="codRecOrder" placeholder="Order / AWB no" style="max-width:160px"><input id="codRecAmt" placeholder="COD ₹" type="number" min="1" style="max-width:120px"><button type="button" onclick="codRecAdd()">+ Record Recovery</button><button type="button" class="secondary" onclick="codRecLoad()">Refresh</button></div><div id="codRecSummary" class="muted" style="margin-top:8px"></div><div id="codRecTbl" style="margin-top:8px"></div></div>';
       billLoad();
+      codRecLoad();
       $('#billQ').addEventListener('input',function(){var v=this.value;clearTimeout(window.__bq);window.__bq=setTimeout(function(){billCheck(v)},300)});
     }
     else if(p==='appsale'){
@@ -18704,6 +18786,34 @@ async function billLoad(){
     d.rows.map(function(x){return '<tr><td><input type="checkbox" class="billPick" data-id="'+x.id+'"></td><td>'+esc(x.pvc_id)+'</td><td>'+esc(x.name||'-')+'</td><td>₹'+Number(x.amount||0).toLocaleString('en-IN')+'</td><td>'+new Date(x.created_at*1000).toLocaleDateString()+'</td><td><button data-id="'+x.id+'" onclick="billRemove(this)">Remove</button></td></tr>'}).join('')+
     '</table>'):'<p class="muted">No billing entries in this range.</p>';
 }
+async function codRecLoad(){
+  var box=$('#codRecTbl');
+  if(!box)return;
+  try{
+    var d=await api('/cod/recoveries');
+    var t=d.totals||{};
+    var summary=$('#codRecSummary');
+    if(summary)summary.innerHTML='This month: <b>'+Number(t.count||0)+'</b> recovered &bull; Customer saved <b>₹'+Number(t.amount||0).toLocaleString('en-IN')+'</b> &bull; Performance fee <b>₹'+Number(t.fee||0).toLocaleString('en-IN')+'</b> (₹'+Number(d.fee_per_order||0)+'/order)';
+    box.innerHTML=(d.rows&&d.rows.length)?('<table><tr><th>PVC ID</th><th>Order</th><th>Amount</th><th>Fee</th><th>Date</th><th></th></tr>'+d.rows.map(function(x){return '<tr><td>'+esc(x.pvc_id)+'</td><td>'+esc(x.order_no||'-')+'</td><td>₹'+Number(x.amount||0).toLocaleString('en-IN')+'</td><td>₹'+Number(x.fee||0)+'</td><td>'+new Date(x.recovered_at*1000).toLocaleDateString()+'</td><td><button type="button" onclick="codRecDel('+Number(x.id)+')">Remove</button></td></tr>'}).join('')+'</table>'):'<p class="muted">No recovery records for this month.</p>';
+  }catch(e){fail(e)}
+}
+async function codRecAdd(){
+  var pvc=($('#codRecPvc')||{}).value||'';
+  var order=($('#codRecOrder')||{}).value||'';
+  var amount=Number(($('#codRecAmt')||{}).value)||0;
+  if(!pvc.trim()){alert('PVC ID is required');return}
+  if(amount<=0){alert('Enter a valid COD amount');return}
+  try{
+    await api('/cod/recoveries',{method:'POST',body:JSON.stringify({pvc_id:pvc,order_no:order,amount:amount})});
+    var p=$('#codRecPvc'),o=$('#codRecOrder'),a=$('#codRecAmt');
+    if(p)p.value='';if(o)o.value='';if(a)a.value='';
+    codRecLoad();
+  }catch(e){fail(e)}
+}
+async function codRecDel(id){
+  if(!confirm('Remove this recovery record?'))return;
+  try{await api('/cod/recoveries?id='+Number(id),{method:'DELETE'});codRecLoad()}catch(e){fail(e)}
+}
 var BILL_ROWS=[];
 function billPickAll(on){Array.prototype.forEach.call(document.querySelectorAll('.billPick'),function(c){c.checked=!!on})}
 async function billMarkPacked(all){
@@ -20949,6 +21059,15 @@ async function pvmCarSave(){
     PVM_CFG.carPhones=phones;
     if(msg)msg.textContent='Saved \u2713';
   }catch(e){if(msg)msg.textContent=e.message||'Save failed'}
+}
+async function svLoad(){
+  var box=$('#svTbl');
+  if(!box)return;
+  try{
+    var d=await api('/leads/site-visits');
+    var rows=d.rows||[];
+    box.innerHTML=rows.length?('<table><tr><th>Name</th><th>Mobile</th><th>Budget</th><th>Site Visit Day</th><th>Status</th><th>Updated</th></tr>'+rows.map(function(x){return '<tr><td>'+esc(x.name||'-')+'</td><td>'+esc(x.mobile||'-')+'</td><td>'+esc(x.budget||'-')+'</td><td><b>'+esc(x.visit_day||'-')+'</b></td><td>'+esc(x.status||'Property Lead')+'</td><td>'+new Date(x.updated_at*1000).toLocaleString()+'</td></tr>'}).join('')+'</table>'):'<p class="muted">No property leads yet. Install the Real Estate industry flow.</p>';
+  }catch(e){box.innerHTML='<p class="muted">Could not load site visits.</p>'}
 }
 async function pvmAutoLoad(){
   try{
