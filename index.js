@@ -571,6 +571,8 @@ function buildTenantEnv(env, tenant, base, apCfg = null) {
     __SKIP_SHOP_HOST: true,
     __PUBLIC_MEDIA_PREFIX: (base || "") + "/media/pub/" + tenant.slug + "/",
     FCM_SERVICE_ACCOUNT: (apCfg && apCfg.fcm_service_account) || env.FCM_SERVICE_ACCOUNT || "",
+    RAZORPAY_KEY_ID: (apCfg && apCfg.razorpay_key_id) || env.RAZORPAY_KEY_ID || "",
+    RAZORPAY_KEY_SECRET: (apCfg && apCfg.razorpay_key_secret) || env.RAZORPAY_KEY_SECRET || "",
     META_VERIFY_TOKEN: tenant.meta_verify_token || ("pvbot_" + tenant.slug),
     META_APP_SECRET: String(tenant.meta_app_secret || "").trim(),
     META_TECH_APP_ID: (apCfg && apCfg.meta_app_id) || "",
