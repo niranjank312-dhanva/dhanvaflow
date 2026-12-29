@@ -405,7 +405,8 @@ CREATE TABLE IF NOT EXISTS shop_products (
   active INTEGER NOT NULL DEFAULT 1,
   sort INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
+  updated_at INTEGER NOT NULL,
+  dummy_key TEXT
 );
 CREATE TABLE IF NOT EXISTS shop_orders (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -419,7 +420,11 @@ CREATE TABLE IF NOT EXISTS shop_orders (
   total REAL NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'New',
   note TEXT,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  payment_method TEXT NOT NULL DEFAULT 'cod',
+  payment_status TEXT NOT NULL DEFAULT 'pending',
+  payment_id TEXT,
+  razorpay_order_id TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_shop_orders_no ON shop_orders(order_no);
 CREATE TABLE IF NOT EXISTS shop_rto (id INTEGER PRIMARY KEY AUTOINCREMENT, order_no TEXT, mobile TEXT, pincode TEXT, created_at INTEGER NOT NULL);
@@ -468,6 +473,36 @@ CREATE TABLE IF NOT EXISTS shop_rate (
   n INTEGER NOT NULL DEFAULT 0,
   ts INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS shop_customers (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  mobile TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  password_hash TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS shop_customer_sessions (
+  token_hash TEXT PRIMARY KEY,
+  customer_id INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_shop_customer_sessions_exp ON shop_customer_sessions(expires_at);
+CREATE TABLE IF NOT EXISTS shop_payment_intents (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  razorpay_order_id TEXT NOT NULL UNIQUE,
+  customer_id INTEGER,
+  mobile TEXT NOT NULL,
+  payment_method TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  amount INTEGER NOT NULL,
+  currency TEXT NOT NULL DEFAULT 'INR',
+  status TEXT NOT NULL DEFAULT 'created',
+  order_no TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_shop_payment_intents_status ON shop_payment_intents(status,created_at);
 INSERT OR IGNORE INTO labels(name,color,created_at) VALUES('New Order','#FFFF00',strftime('%s','now'));
 INSERT OR IGNORE INTO labels(name,color,created_at) VALUES('Edited','#D4A017',strftime('%s','now'));
 INSERT OR IGNORE INTO labels(name,color,created_at) VALUES('Approved','#90EE90',strftime('%s','now'));
@@ -912,12 +947,18 @@ async function init(env) {
     if (spc.length && !spc.some(c => c.name === "out_of_stock")) await env.DB.prepare("ALTER TABLE shop_products ADD COLUMN out_of_stock INTEGER NOT NULL DEFAULT 0").run();
     if (spc.length && !spc.some(c => c.name === "design_id")) await env.DB.prepare("ALTER TABLE shop_products ADD COLUMN design_id INTEGER").run();
     if (spc.length && !spc.some(c => c.name === "tpl_id")) await env.DB.prepare("ALTER TABLE shop_products ADD COLUMN tpl_id INTEGER").run();
+    if (spc.length && !spc.some(c => c.name === "dummy_key")) await env.DB.prepare("ALTER TABLE shop_products ADD COLUMN dummy_key TEXT").run();
     const soc = (await env.DB.prepare("PRAGMA table_info(shop_orders)").all()).results || [];
     if (soc.length && !soc.some(c => c.name === "conf_status")) await env.DB.prepare("ALTER TABLE shop_orders ADD COLUMN conf_status TEXT NOT NULL DEFAULT 'auto'").run();
     if (soc.length && !soc.some(c => c.name === "conf_sent_at")) await env.DB.prepare("ALTER TABLE shop_orders ADD COLUMN conf_sent_at INTEGER").run();
     if (soc.length && !soc.some(c => c.name === "conf_at")) await env.DB.prepare("ALTER TABLE shop_orders ADD COLUMN conf_at INTEGER").run();
     if (soc.length && !soc.some(c => c.name === "packed_at")) await env.DB.prepare("ALTER TABLE shop_orders ADD COLUMN packed_at INTEGER").run();
     if (soc.length && !soc.some(c => c.name === "risk")) await env.DB.prepare("ALTER TABLE shop_orders ADD COLUMN risk TEXT NOT NULL DEFAULT ''").run();
+    if (soc.length && !soc.some(c => c.name === "payment_method")) await env.DB.prepare("ALTER TABLE shop_orders ADD COLUMN payment_method TEXT NOT NULL DEFAULT 'cod'").run();
+    if (soc.length && !soc.some(c => c.name === "payment_status")) await env.DB.prepare("ALTER TABLE shop_orders ADD COLUMN payment_status TEXT NOT NULL DEFAULT 'pending'").run();
+    if (soc.length && !soc.some(c => c.name === "payment_id")) await env.DB.prepare("ALTER TABLE shop_orders ADD COLUMN payment_id TEXT").run();
+    if (soc.length && !soc.some(c => c.name === "razorpay_order_id")) await env.DB.prepare("ALTER TABLE shop_orders ADD COLUMN razorpay_order_id TEXT").run();
+    await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_shop_orders_rzp ON shop_orders(razorpay_order_id)").run();
     const ctc = (await env.DB.prepare("PRAGMA table_info(custom_templates)").all()).results || [];
     if (ctc.length && !ctc.some(c => c.name === "thumb_r2_key")) await env.DB.prepare("ALTER TABLE custom_templates ADD COLUMN thumb_r2_key TEXT").run();
     if (ctc.length && !ctc.some(c => c.name === "web_hidden")) await env.DB.prepare("ALTER TABLE custom_templates ADD COLUMN web_hidden INTEGER DEFAULT 0").run();
@@ -5212,7 +5253,7 @@ async function api(request, env, ctx) {
   }
   if (path.startsWith("/api/indiapost/webhook")) return await handleIndiaPostWebhook(request, env, path);
   if (path.startsWith("/media/")) return await mediaAccess(request, env, decodeURIComponent(path.slice(7)));
-  const PUBLIC_API_PATHS = ["/api/pincode", "/api/fcm/register", "/api/frame-order", "/api/custom-template-order", "/api/shop/catalog", "/api/shop/order", "/api/shop/upload", "/api/shop/track", "/api/shop/cart-save", "/api/shop/recent-buyers", "/api/shop/reviews", "/api/shop/review", "/api/shop/review-photo", "/api/shop/feedback", "/api/shop/hit", "/api/shop/wa-click"];
+  const PUBLIC_API_PATHS = ["/api/pincode", "/api/fcm/register", "/api/frame-order", "/api/custom-template-order", "/api/shop/catalog", "/api/shop/order", "/api/shop/auth/register", "/api/shop/auth/login", "/api/shop/auth/me", "/api/shop/auth/logout", "/api/shop/upload", "/api/shop/track", "/api/shop/cart-save", "/api/shop/recent-buyers", "/api/shop/reviews", "/api/shop/review", "/api/shop/review-photo", "/api/shop/feedback", "/api/shop/hit", "/api/shop/wa-click"];
   if (!PUBLIC_API_PATHS.includes(path) && !(path === "/api/frame-designs" && request.method === "GET") && !(path === "/api/custom-templates" && request.method === "GET") && !INTERNAL_REQS.has(request)) await requireAuth(request, env);
   if (path === "/api/pincode" && request.method === "GET") {
     const pin = String(url.searchParams.get("pin") || "").replace(/[^0-9]/g, "");
@@ -8073,6 +8114,47 @@ async function api(request, env, ctx) {
       return json({ error: String((e && e.message) || e) }, 500);
     }
   }
+  if (path === "/api/shop/auth/register" && request.method === "POST") {
+    const b = await body(request);
+    const ip = request.headers.get("cf-connecting-ip") || "x";
+    if (!(await shopRateOk(env, "shop-reg:" + ip, 10, 3600))) return json({ error: "Too many attempts. Please try later." }, 429);
+    const mobile = String(b.mobile || "").replace(/[^0-9]/g, "").slice(-10);
+    const password = String(b.password || "");
+    const name = String(b.name || "").replace(/[\r\n\t]+/g, " ").trim().slice(0, 80);
+    if (mobile.length !== 10) return json({ error: "Enter a valid 10 digit mobile number" }, 400);
+    if (password.length < 6 || password.length > 100) return json({ error: "Password must be 6 to 100 characters" }, 400);
+    if (!name) return json({ error: "Enter your name" }, 400);
+    const existing = await env.DB.prepare("SELECT id FROM shop_customers WHERE mobile=?").bind(mobile).first();
+    if (existing) return json({ error: "This mobile number is already registered. Please login." }, 409);
+    try {
+      const hash = await passwordHash(password), t = now();
+      const ins = await env.DB.prepare("INSERT INTO shop_customers(mobile,name,password_hash,created_at,updated_at) VALUES(?,?,?,?,?)").bind(mobile, name, hash, t, t).run();
+      const customerId = Number(ins && ins.meta && ins.meta.last_row_id);
+      const raw = await shopCreateShopSession(env, customerId);
+      return json({ ok: true, customer: { id: customerId, mobile, name } }, 201, { "set-cookie": shopSessionCookie(raw), "cache-control": "no-store" });
+    } catch (e) {
+      return json({ error: "Could not create the account. Please try again." }, 500);
+    }
+  }
+  if (path === "/api/shop/auth/login" && request.method === "POST") {
+    const b = await body(request);
+    const ip = request.headers.get("cf-connecting-ip") || "x";
+    if (!(await shopRateOk(env, "shop-login:" + ip, 20, 3600))) return json({ error: "Too many attempts. Please try later." }, 429);
+    const mobile = String(b.mobile || "").replace(/[^0-9]/g, "").slice(-10), password = String(b.password || "");
+    const customer = await env.DB.prepare("SELECT * FROM shop_customers WHERE mobile=?").bind(mobile).first();
+    if (!customer || !(await passwordVerify(password, customer.password_hash))) return json({ error: "Invalid mobile number or password" }, 401);
+    const raw = await shopCreateShopSession(env, customer.id);
+    return json({ ok: true, customer: shopCustomerOut(customer) }, 200, { "set-cookie": shopSessionCookie(raw), "cache-control": "no-store" });
+  }
+  if (path === "/api/shop/auth/me" && request.method === "GET") {
+    const customer = await shopCustomerForRequest(request, env);
+    return json({ customer: customer ? shopCustomerOut(customer) : null }, 200, { "cache-control": "no-store" });
+  }
+  if (path === "/api/shop/auth/logout" && request.method === "POST") {
+    const raw = shopRequestToken(request);
+    if (raw) await env.DB.prepare("DELETE FROM shop_customer_sessions WHERE token_hash=?").bind(await shopTokenHash(env, raw)).run();
+    return json({ ok: true }, 200, { "set-cookie": shopClearSessionCookie(), "cache-control": "no-store" });
+  }
   if (path === "/api/shop/catalog" && request.method === "GET") {
     const catKey = shopCatCacheKey(env);
     try { const hit = await caches.default.match(catKey); if (hit) return hit; } catch (e) {}
@@ -8102,7 +8184,8 @@ async function api(request, env, ctx) {
     } catch (e) {}
     const number = await shopNumber(env);
     const pxc = await shopPixelCfg(env);
-    const catRes = json({ name: brandName(env), whatsapp: await shopWaDigits(env, number), categories: cats, collections, home: await (async () => { const h = await shopHomeCfg(env); return { tam: h.tam, title: h.title, sub: h.sub, btn: h.btn, imgs: h.imgs.map(k => k ? "/media/pub/" + k : "") }; })(), products, eta: await shopEta(env), eta_note: await shopEtaNote(env), cod: await shopCodCfg(env), confirm: !!(await shopOrdCfg(env)).conf, lang: await shopLangOn(env), pixel_id: pxc.pixel });
+    const storeCfg = await shopStoreCfg(env), payCfg = await shopPaymentConfig(env, storeCfg);
+    const catRes = json({ name: storeCfg.type === "classic" ? brandName(env) : storeCfg.label, whatsapp: await shopWaDigits(env, number), categories: cats, collections, home: await (async () => { const h = await shopHomeCfg(env); return { tam: h.tam, title: h.title, sub: h.sub, btn: h.btn, imgs: h.imgs.map(k => k ? "/media/pub/" + k : "") }; })(), products, eta: await shopEta(env), eta_note: await shopEtaNote(env), cod: await shopCodCfg(env), confirm: !!(await shopOrdCfg(env)).conf, lang: await shopLangOn(env), pixel_id: pxc.pixel, store_type: storeCfg.type, store_type_label: storeCfg.label, store_name: storeCfg.label, auth_required: storeCfg.authRequired, payment_methods: payCfg.methods, razorpay_key_id: payCfg.keyId, cart_recovery: { enabled: storeCfg.recoveryOn, minutes: storeCfg.recoveryMinutes } });
     try { const cc = new Response(catRes.clone().body, catRes); cc.headers.set("cache-control", "public, max-age=60"); const pr = caches.default.put(catKey, cc); if (ctx && ctx.waitUntil) ctx.waitUntil(pr); } catch (e) {}
     return catRes;
   }
@@ -8130,13 +8213,34 @@ async function api(request, env, ctx) {
     return json({ ok: true, code: "CD" + r.meta.last_row_id });
   }
   if (path === "/api/shop/order" && request.method === "POST") {
-    const b = await body(request);
+    let b = await body(request);
     const ip = request.headers.get("cf-connecting-ip") || "x";
     if (!(await shopRateOk(env, "ord:" + ip, 10, 3600))) return json({ error: "Too many orders from this device. Please try after some time." }, 429);
-    const mobile = String(b.mobile || "").replace(/[^0-9]/g, "").slice(-10);
+    const storeCfg = await shopStoreCfg(env), shopCustomer = await shopCustomerForRequest(request, env);
+    if (storeCfg.authRequired && !shopCustomer) return json({ error: "Please login or create a password to place the order" }, 401);
+    let paymentMethod = String(b.payment_method || "cod").toLowerCase();
+    if (!["cod", "card", "upi"].includes(paymentMethod)) return json({ error: "Choose Card, UPI or Cash on Delivery" }, 400);
+    let mobile = String(b.mobile || "").replace(/[^0-9]/g, "").slice(-10);
+    if (shopCustomer && storeCfg.authRequired) { b.mobile = shopCustomer.mobile; mobile = shopCustomer.mobile; }
     if (mobile.length !== 10) return json({ error: "Enter a valid 10 digit mobile number" }, 400);
     if (!(await shopRateOk(env, "ordm:" + mobile, 5, 3600))) return json({ error: "Too many orders for this number. Please try after some time." }, 429);
-    if (!b.cod_ok) return json({ error: "Please tick the Cash on Delivery confirmation" }, 400);
+    const payCfg = await shopPaymentConfig(env, storeCfg), hasPaymentResponse = !!(b.razorpay_signature || b.razorpay_payment_id || b.razorpay_order_id);
+    let paymentVerified = false, verifiedIntent = null, paymentId = null, razorpayOrderId = null;
+    if (paymentMethod !== "cod" && hasPaymentResponse) {
+      const verified = await shopVerifyShopPayment(env, b, shopCustomer);
+      if (verified.error) return json({ error: verified.error }, 400);
+      if (verified.already) return json({ ok: true, order_no: verified.intent.order_no, total: Number(verified.intent.amount) / 100, payment_method: paymentMethod, payment_status: "paid", already: true });
+      verifiedIntent = verified.intent;
+      const savedPayload = shopParseJson(verified.intent.payload_json, {});
+      b = Object.assign({}, savedPayload, { payment_method: paymentMethod, mobile: verified.intent.mobile });
+      mobile = String(verified.intent.mobile);
+      paymentId = String(verified.payment.id || "");
+      razorpayOrderId = String(verified.intent.razorpay_order_id);
+      paymentVerified = true;
+    }
+    const selectedPay = payCfg.methods.find(m => m.id === paymentMethod);
+    if (!paymentVerified && (!selectedPay || !selectedPay.available)) return json({ error: paymentMethod === "cod" ? "Cash on Delivery is not available" : "This online payment option is not configured" }, 400);
+    if (paymentMethod === "cod" && !b.cod_ok) return json({ error: "Please tick the Cash on Delivery confirmation" }, 400);
     const addr = b.address || {};
     const need = ["name", "door_no", "street", "village", "district", "pincode"];
     if (need.some(k => !String(addr[k] || "").trim())) return json({ error: "Please fill the full delivery address" }, 400);
@@ -8174,28 +8278,56 @@ async function api(request, env, ctx) {
       total += opt.price * qty;
     }
     const codc = await shopCodCfg(env);
-    const codChg = codc.on && codc.amt > 0 ? codc.amt : 0;
+    const codChg = paymentMethod === "cod" && codc.on && codc.amt > 0 ? codc.amt : 0;
     total += codChg;
     const number = await shopNumber(env);
     if (!number) return json({ error: "Shop is not ready yet. Please WhatsApp us." }, 400);
+    if (paymentMethod !== "cod" && !paymentVerified) {
+      const amount = Math.max(1, Math.round(total * 100));
+      try {
+        const rzpOrder = await shopRazorpayFetch(env, "/orders", "POST", {
+          amount, currency: "INR", receipt: "shop_" + crypto.randomUUID().replace(/-/g, "").slice(0, 24),
+          notes: { mobile, payment_method: paymentMethod, store_type: storeCfg.type }
+        });
+        const intentPayload = Object.assign({}, b);
+        delete intentPayload.razorpay_signature; delete intentPayload.razorpay_payment_id; delete intentPayload.razorpay_order_id;
+        const t = now();
+        await env.DB.prepare("INSERT INTO shop_payment_intents(razorpay_order_id,customer_id,mobile,payment_method,payload_json,amount,currency,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,'created',?,?)").bind(rzpOrder.id, shopCustomer ? shopCustomer.id : null, mobile, paymentMethod, JSON.stringify(intentPayload), amount, "INR", t, t).run();
+        return json({ ok: true, payment_required: true, key_id: payCfg.keyId, order_id: rzpOrder.id, amount, currency: "INR" });
+      } catch (e) {
+        return json({ error: "Could not start online payment. Please try again or choose Cash on Delivery." }, 502);
+      }
+    }
+    if (paymentVerified && Math.round(total * 100) !== Number(verifiedIntent.amount)) return json({ error: "Order total changed after payment. Please contact us before paying again." }, 400);
+    const paymentStatus = paymentMethod === "cod" ? "pending" : "paid";
+    if (paymentVerified) {
+      const existingOrder = await env.DB.prepare("SELECT order_no,total FROM shop_orders WHERE razorpay_order_id=?").bind(razorpayOrderId).first();
+      if (existingOrder) {
+        try { await env.DB.prepare("UPDATE shop_payment_intents SET status='paid',order_no=?,updated_at=? WHERE razorpay_order_id=?").bind(existingOrder.order_no, now(), razorpayOrderId).run(); } catch (e) {}
+        return json({ ok: true, order_no: existingOrder.order_no, total: existingOrder.total, payment_method: paymentMethod, payment_status: "paid", already: true });
+      }
+    }
     try {
       const { customer, conversation } = await getConversation(env, "91" + mobile, number.phone_number_id, String(addr.name || "").trim().slice(0, 80), null);
       await assignPvcIdIfMissing(env, customer.id);
       const addrClean = {};
       ADDR_KEYS.forEach(k => { addrClean[k] = String(addr[k] || (k === "delivery_mobile" ? mobile : "")).trim().slice(0, 200); });
       const oc = await shopOrdCfg(env);
-      const gate = !!(oc.conf || oc.confDz);
+      const gate = storeCfg.type === "classic" && !!(oc.conf || oc.confDz);
       const addrJsonStr = JSON.stringify(addrClean);
       if (gate) {
         await env.DB.prepare("UPDATE customers SET address_json=?,address_at=?,address_src='manual',updated_at=? WHERE id=? AND (address_json IS NULL OR TRIM(address_json) IN ('','{}'))").bind(addrJsonStr, now(), now(), customer.id).run();
       } else {
         await env.DB.prepare("UPDATE customers SET address_json=?,address_at=?,address_src='manual',updated_at=? WHERE id=?").bind(addrJsonStr, now(), now(), customer.id).run();
       }
-      const ins = await env.DB.prepare("INSERT INTO shop_orders(customer_id,conversation_id,mobile,name,address_json,items_json,total,status,note,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)").bind(customer.id, conversation.id, mobile, addrClean.name, addrJsonStr, JSON.stringify(items), total, "New", String(b.note || "").slice(0, 500), now()).run();
+      const ins = await env.DB.prepare("INSERT INTO shop_orders(customer_id,conversation_id,mobile,name,address_json,items_json,total,status,note,created_at,payment_method,payment_status,payment_id,razorpay_order_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)").bind(customer.id, conversation.id, mobile, addrClean.name, addrJsonStr, JSON.stringify(items), total, "New", String(b.note || "").slice(0, 500), now(), paymentMethod, paymentStatus, paymentId, razorpayOrderId).run();
       const oid = Number(ins && ins.meta && ins.meta.last_row_id);
       try { await shopWebLabel(env, customer.id); } catch (e) {}
       const orderNo = "PVS" + (1000 + oid);
       await env.DB.prepare("UPDATE shop_orders SET order_no=? WHERE id=?").bind(orderNo, oid).run();
+      if (verifiedIntent) {
+        try { await env.DB.prepare("UPDATE shop_payment_intents SET status='paid',order_no=?,updated_at=? WHERE razorpay_order_id=?").bind(orderNo, now(), razorpayOrderId).run(); } catch (e) { console.log("SHOP_PAYMENT_INTENT_DONE_ERROR " + String((e && e.message) || e)); }
+      }
       let riskTxt = "";
       try { riskTxt = await shopRiskCheck(env, mobile, addrClean.delivery_mobile, addrClean.pincode); } catch (e) {}
       await env.DB.prepare("UPDATE shop_orders SET risk=?,conf_status=?,conf_sent_at=? WHERE id=?").bind(riskTxt, gate ? "" : "auto", gate ? now() : null, oid).run();
@@ -8233,10 +8365,13 @@ async function api(request, env, ctx) {
       } catch (e) { console.log("SHOP_STOCK_DEC_ERROR " + String((e && e.message) || e)); }
       const lines = items.map(i => "- " + i.name + " (" + i.option + ")" + (i.qty > 1 ? " x" + i.qty : "")).join("\n");
       const hasDz = items.some(x => x.design_key), hasOt = items.some(x => !x.design_key);
-      const nextEn = [hasDz ? "Your design is saved. We will check your photos, print and frame it, then send you the frame photo, bill and tracking details on WhatsApp before dispatch." : "", hasOt ? "We will edit your photos and send the preview on WhatsApp. We will frame only after you approve." : ""].filter(Boolean).join(" ");
-      const nextTa = [hasDz ? "உங்கள் டிசைன் சேமிக்கப்பட்டது. உங்கள் போட்டோக்களை சரிபார்த்து, பிரிண்ட் செய்து, ஃபிரேம் செய்த பிறகு, பார்சல் அனுப்புவதற்கு முன் ஃபிரேம் போட்டோ, பில் மற்றும் டிராக்கிங் விவரங்களை WhatsApp-ல் அனுப்புவோம்." : "", hasOt ? "உங்கள் போட்டோக்களை எடிட் செய்து WhatsApp-ல் preview அனுப்புவோம். நீங்கள் approve செய்த பிறகு மட்டுமே ஃபிரேம் செய்வோம்." : ""].filter(Boolean).join(" ");
-      const msg = "Hello " + addrClean.name + "! Your order " + orderNo + " is received.\n" + lines + "\nTotal: Rs " + total + " (Cash on Delivery" + (codChg ? ", includes COD charge Rs " + codChg : "") + ")\n" + nextEn + " You pay in cash on delivery. - " + brandName(env);
-      const npush = pushNotifyAll(env, { title: "New website order " + orderNo, body: (addrClean.name || mobile) + " - Rs " + total + " COD - " + lines.replace(/\n/g, ", ").slice(0, 150), tag: "shop-" + orderNo, chat: conversation.id }).catch(e => console.log("SHOP_ORDER_PUSH_ERROR " + String((e && e.message) || e)));
+      const classicShop = storeCfg.type === "classic";
+      const nextEn = classicShop ? [hasDz ? "Your design is saved. We will check your photos, print and frame it, then send you the frame photo, bill and tracking details on WhatsApp before dispatch." : "", hasOt ? "We will edit your photos and send the preview on WhatsApp. We will frame only after you approve." : ""].filter(Boolean).join(" ") : "We will pack and dispatch your order. Tracking details will be shared on WhatsApp.";
+      const nextTa = classicShop ? [hasDz ? "உங்கள் டிசைன் சேமிக்கப்பட்டது. உங்கள் போட்டோக்களை சரிபார்த்து, பிரிண்ட் செய்து, ஃபிரேம் செய்து, பார்சல் அனுப்புவதற்கு முன் ஃபிரேம் போட்டோ, பில் மற்றும் டிராக்கிங் விவரங்களை WhatsApp-ல் அனுப்புவோம்." : "", hasOt ? "உங்கள் போட்டோக்களை எடிட் செய்து WhatsApp-ல் preview அனுப்புவோம். நீங்கள் approve செய்த பிறகு மட்டுமே ஃபிரேம் செய்வோம்." : ""].filter(Boolean).join(" ") : "உங்கள் ஆர்டர் பேக் செய்யப்பட்டு அனுப்பப்படும். டிராக்கிங் விவரங்கள் WhatsApp-ல் பகிரப்படும்.";
+      const payLabel = paymentMethod === "cod" ? "Cash on Delivery" : (paymentMethod === "upi" ? "UPI" : "Card");
+      const paymentMessage = paymentMethod === "cod" ? "Cash on Delivery" + (codChg ? ", includes COD charge Rs " + codChg : "") : payLabel + " - Paid online";
+      const msg = "Hello " + addrClean.name + "! Your order " + orderNo + " is received.\n" + lines + "\nTotal: Rs " + total + " (" + paymentMessage + ")\n" + nextEn + (paymentMethod === "cod" ? " You pay in cash on delivery." : " Payment received successfully.") + " - " + brandName(env);
+      const npush = pushNotifyAll(env, { title: "New website order " + orderNo, body: (addrClean.name || mobile) + " - Rs " + total + " " + (paymentMethod === "cod" ? "COD" : payLabel + " PAID") + " - " + lines.replace(/\n/g, ", ").slice(0, 150), tag: "shop-" + orderNo, chat: conversation.id }).catch(e => console.log("SHOP_ORDER_PUSH_ERROR " + String((e && e.message) || e)));
       if (ctx && ctx.waitUntil) ctx.waitUntil(npush);
       const sp = (async () => {
         if (gate) {
@@ -8288,7 +8423,7 @@ async function api(request, env, ctx) {
       if (ctx && ctx.waitUntil) ctx.waitUntil(sp); else await sp;
       const cp = shopCapiPurchase(env, { orderNo, total, items, name: addrClean.name, mobile, contact: addrClean.delivery_mobile, city: addrClean.village, pin: addrClean.pincode, ip: request.headers.get("cf-connecting-ip") || "", ua: request.headers.get("user-agent") || "", fbp: b.fbp, fbc: b.fbc, url: b.url });
       if (ctx && ctx.waitUntil) ctx.waitUntil(cp);
-      return json({ ok: true, order_no: orderNo, total, whatsapp: await shopWaDigits(env, number) });
+      return json({ ok: true, order_no: orderNo, total, payment_method: paymentMethod, payment_status: paymentStatus, whatsapp: await shopWaDigits(env, number) });
     } catch (e) {
       return json({ error: "Could not place order. Please WhatsApp us. " + String((e && e.message) || e) }, 500);
     }
@@ -8481,11 +8616,13 @@ async function api(request, env, ctx) {
     } catch (e) { return json({ error: String((e && e.message) || e).slice(0, 200) }, 400); }
   }
   if (path === "/api/shop/cart-save" && request.method === "POST") {
+    const b = await body(request);
+    const storeCfg = await shopStoreCfg(env), shopCustomer = await shopCustomerForRequest(request, env);
+    if (storeCfg.authRequired && !shopCustomer) return json({ error: "Please login or create a password to save your cart" }, 401);
     try {
-      const b = await body(request);
       const ip = request.headers.get("cf-connecting-ip") || "x";
       if (!(await shopRateOk(env, "cart:" + ip, 60, 3600))) return json({ ok: true });
-      const mobile = String(b.mobile || "").replace(/[^0-9]/g, "").slice(-10);
+      const mobile = storeCfg.authRequired && shopCustomer ? shopCustomer.mobile : String(b.mobile || "").replace(/[^0-9]/g, "").slice(-10);
       if (mobile.length !== 10) return json({ ok: true });
       const list = Array.isArray(b.items) ? b.items.slice(0, 10) : [];
       const items = [];
@@ -8500,10 +8637,10 @@ async function api(request, env, ctx) {
         total += opt.price * qty;
       }
       if (!items.length) return json({ ok: true });
-      const name = String(b.name || "").trim().slice(0, 80);
+      const name = storeCfg.authRequired && shopCustomer ? shopCustomer.name : String(b.name || "").trim().slice(0, 80);
       const t = now();
-      const open = await env.DB.prepare("SELECT id FROM shop_carts WHERE mobile=? AND status='open' ORDER BY id DESC LIMIT 1").bind(mobile).first();
-      if (open) await env.DB.prepare("UPDATE shop_carts SET items_json=?,total=?,name=?,updated_at=? WHERE id=?").bind(JSON.stringify(items), total, name, t, open.id).run();
+      const open = await env.DB.prepare("SELECT id FROM shop_carts WHERE mobile=? AND status IN ('open','sent') ORDER BY id DESC LIMIT 1").bind(mobile).first();
+      if (open) await env.DB.prepare("UPDATE shop_carts SET items_json=?,total=?,name=?,status='open',sent_at=NULL,updated_at=? WHERE id=?").bind(JSON.stringify(items), total, name, t, open.id).run();
       else {
         const recent = await env.DB.prepare("SELECT id FROM shop_carts WHERE mobile=? AND status IN ('sent','ordered') AND updated_at>? LIMIT 1").bind(mobile, t - 3 * 86400).first();
         if (!recent) await env.DB.prepare("INSERT INTO shop_carts(mobile,name,items_json,total,status,created_at,updated_at) VALUES(?,?,?,?,'open',?,?)").bind(mobile, name, JSON.stringify(items), total, t, t).run();
@@ -8576,17 +8713,21 @@ async function api(request, env, ctx) {
       } catch (e) {}
       const order = ["New", "Confirmed", "Packed", "Delivered"];
       const rank = Math.max(order.indexOf(o.status), order.indexOf(stage));
-      outs.push({ order_no: o.order_no, total: o.total, status: o.status === "Cancelled" ? "Cancelled" : order[Math.max(0, rank)], created_at: o.created_at, items: shopParseJson(o.items_json, []).map(i => ({ name: i.name, option: i.option, qty: i.qty })) });
+      outs.push({ order_no: o.order_no, total: o.total, status: o.status === "Cancelled" ? "Cancelled" : order[Math.max(0, rank)], created_at: o.created_at, payment_method: o.payment_method || "cod", payment_status: o.payment_status || "pending", items: shopParseJson(o.items_json, []).map(i => ({ name: i.name, option: i.option, qty: i.qty })) });
     }
     return json(Object.assign({ orders: outs }, outs[0]));
   }
   if (path === "/api/shop/admin/sync-templates" && request.method === "POST") {
     return json(Object.assign({ ok: true }, await shopSyncTemplates(env, 0)));
   }
+  if (path === "/api/shop/admin/products/seed-dummy" && request.method === "POST") {
+    const added = await seedShopDummyProducts(env);
+    return json({ ok: true, added });
+  }
   if (path === "/api/shop/admin/products" && request.method === "GET") {
     const rows = (await env.DB.prepare("SELECT * FROM shop_products ORDER BY sort ASC, id DESC").all()).results || [];
     const dmap = await shopDesignMap(env);
-    return json(rows.map(r => Object.assign(shopProductOut(r, shopDesignOf(dmap, r) || null), { active: !!r.active, sort: r.sort, design_kind: r.design_kind || "", design_id: r.design_id || 0, offer_zone: !!r.offer_zone, image_keys: [r.image_key].concat(shopParseJson(r.images_json, [])).filter(Boolean), options_raw: shopOptions(r) })));
+    return json(rows.map(r => Object.assign(shopProductOut(r, shopDesignOf(dmap, r) || null), { active: !!r.active, sort: r.sort, dummy_key: r.dummy_key || "", design_kind: r.design_kind || "", design_id: r.design_id || 0, offer_zone: !!r.offer_zone, image_keys: [r.image_key].concat(shopParseJson(r.images_json, [])).filter(Boolean), options_raw: shopOptions(r) })));
   }
   if (path === "/api/shop/admin/products" && request.method === "POST") {
     const b = await body(request);
@@ -8613,6 +8754,7 @@ async function api(request, env, ctx) {
     } else {
       await env.DB.prepare("INSERT INTO shop_products(name,category,description,image_key,images_json,options_json,photos_needed,design_kind,design_id,offer_zone,show_mrp,featured,active,sort,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)").bind(name, cat, desc, keys[0] || null, JSON.stringify(keys.slice(1)), JSON.stringify(opts), isNaN(pn) ? 1 : pn, dKind, dId, b.offer_zone ? 1 : 0, b.show_mrp ? 1 : 0, b.featured ? 1 : 0, b.active === false ? 0 : 1, Math.round(Number(b.sort) || 0), t, t).run();
     }
+    await shopInvalidateCatalog(env);
     return json({ ok: true });
   }
   if (path === "/api/shop/admin/home" && request.method === "GET") {
@@ -8685,7 +8827,7 @@ async function api(request, env, ctx) {
       const ar = (await env.DB.prepare("SELECT id,wa_message_id,edited_r2_key,status FROM image_edit_approvals WHERE wa_message_id LIKE 'shop:%' ORDER BY id DESC LIMIT 2000").all()).results || [];
       ar.forEach(a => { const m = String(a.wa_message_id).match(/^shop:([^:]+):(\d+)$/); if (m) { (aiMap[m[1]] = aiMap[m[1]] || {})[m[2]] = { id: a.id, ed: a.edited_r2_key || "", st: a.status || "" }; } });
     } catch (eai) {}
-    return json(rows.map(r => ({ lbl: lblMap[r.conversation_id] || "", ai: aiMap[r.order_no] || {}, packed_at: r.packed_at || 0, rev_sent: revSent.has("revreq_" + r.id), id: r.id, order_no: r.order_no, pvc_id: r.pvc_id, mobile: r.mobile, name: r.name, address: shopParseJson(r.address_json, {}), items: shopParseJson(r.items_json, []), total: r.total, status: r.status, note: r.note, conversation_id: r.conversation_id, created_at: r.created_at, conf_status: r.conf_status || "", conf_sent_at: r.conf_sent_at || 0, conf_at: r.conf_at || 0, risk: r.risk || "" })));
+    return json(rows.map(r => ({ lbl: lblMap[r.conversation_id] || "", ai: aiMap[r.order_no] || {}, packed_at: r.packed_at || 0, rev_sent: revSent.has("revreq_" + r.id), id: r.id, order_no: r.order_no, pvc_id: r.pvc_id, mobile: r.mobile, name: r.name, address: shopParseJson(r.address_json, {}), items: shopParseJson(r.items_json, []), total: r.total, status: r.status, payment_method: r.payment_method || "cod", payment_status: r.payment_status || "pending", payment_id: r.payment_id || "", razorpay_order_id: r.razorpay_order_id || "", note: r.note, conversation_id: r.conversation_id, created_at: r.created_at, conf_status: r.conf_status || "", conf_sent_at: r.conf_sent_at || 0, conf_at: r.conf_at || 0, risk: r.risk || "" })));
   }
   if (path === "/api/shop/admin/welcome" && request.method === "GET") {
     return json(await shopWelcomeCfg(env));
@@ -8706,7 +8848,7 @@ async function api(request, env, ctx) {
     const pvmCarCfg = await pvmCarouselCfg(env);
     let waNum = "";
     try { const row = await env.DB.prepare("SELECT v FROM shop_cfg WHERE k='wa_number'").first(); waNum = (row && row.v) || ""; } catch (e) {}
-    return json({ eta_note: await shopEtaNote(env), pvm_flow_map: pvmFlowMap, pvm_det_flow_map: pvmDetMap, wa_number: waNum, prev_hours: e.prev_hours, start_hr: e.start_hr, end_hr: e.end_hr, preview_days: e.preview_days, delivery_days: e.delivery_days, preview: e.preview, delivery: e.delivery, tpl_name: tc.name, tpl_lang: tc.lang, cart_tpl_name: tc.cart, trk_tpl_name: tc.trk, trk_tpl_name2: tc.trk2, trk_link: tc.link, pixel_id: (await shopPixelCfg(env)).pixel, pixel_test: (await shopPixelCfg(env)).test, pixel_last: (await shopPixelCfg(env)).last, lang_on: await shopLangOn(env), cod_on: (await shopCodCfg(env)).on, cod_amt: (await shopCodCfg(env)).amt, conf_tpl_name: (await shopOrdCfg(env)).conf, conf_dz_tpl_name: (await shopOrdCfg(env)).confDz, del_tpl_name: (await shopOrdCfg(env)).del, rea_tpl_name: (await shopOrdCfg(env)).rea, ord_tpl_lang: (await shopOrdCfg(env)).lang, pvm_size_img_key: pvmCfg.sizeImgKey, pvm_size_img_url: pvmCfg.sizeImgKey ? "/media/pub/" + pvmCfg.sizeImgKey : "", pvm_size_img_mime: pvmCfg.sizeImgMime, pvm_size_imgs: pvmCfg.sizeImgs, pvm_cal_reply_on: pvmCfg.calReplyOn, pvm_budget_reply_on: pvmCfg.budgetReplyOn, pvm_carousel_on: pvmCarCfg.enabled, pvm_car_hide_cap: pvmCarCfg.hideCaptions, pvm_carousel_phones: pvmCarCfg.phones, pvm_extra_models: pvmCarCfg.extraModels });
+    return json({ eta_note: await shopEtaNote(env), pvm_flow_map: pvmFlowMap, pvm_det_flow_map: pvmDetMap, wa_number: waNum, prev_hours: e.prev_hours, start_hr: e.start_hr, end_hr: e.end_hr, preview_days: e.preview_days, delivery_days: e.delivery_days, preview: e.preview, delivery: e.delivery, tpl_name: tc.name, tpl_lang: tc.lang, cart_tpl_name: tc.cart, trk_tpl_name: tc.trk, trk_tpl_name2: tc.trk2, trk_link: tc.link, pixel_id: (await shopPixelCfg(env)).pixel, pixel_test: (await shopPixelCfg(env)).test, pixel_last: (await shopPixelCfg(env)).last, lang_on: await shopLangOn(env), cod_on: (await shopCodCfg(env)).on, cod_amt: (await shopCodCfg(env)).amt, store_type: (await shopStoreCfg(env)).type, store_type_label: (await shopStoreCfg(env)).label, shop_auth_required: (await shopStoreCfg(env)).authRequired, pay_card_on: (await shopStoreCfg(env)).payment.card, pay_upi_on: (await shopStoreCfg(env)).payment.upi, pay_cod_on: (await shopStoreCfg(env)).payment.cod, cart_recover_on: (await shopStoreCfg(env)).recoveryOn, cart_recover_minutes: (await shopStoreCfg(env)).recoveryMinutes, razorpay_configured: (await shopPaymentConfig(env, await shopStoreCfg(env))).configured, conf_tpl_name: (await shopOrdCfg(env)).conf, conf_dz_tpl_name: (await shopOrdCfg(env)).confDz, del_tpl_name: (await shopOrdCfg(env)).del, rea_tpl_name: (await shopOrdCfg(env)).rea, ord_tpl_lang: (await shopOrdCfg(env)).lang, pvm_size_img_key: pvmCfg.sizeImgKey, pvm_size_img_url: pvmCfg.sizeImgKey ? "/media/pub/" + pvmCfg.sizeImgKey : "", pvm_size_img_mime: pvmCfg.sizeImgMime, pvm_size_imgs: pvmCfg.sizeImgs, pvm_cal_reply_on: pvmCfg.calReplyOn, pvm_budget_reply_on: pvmCfg.budgetReplyOn, pvm_carousel_on: pvmCarCfg.enabled, pvm_car_hide_cap: pvmCarCfg.hideCaptions, pvm_carousel_phones: pvmCarCfg.phones, pvm_extra_models: pvmCarCfg.extraModels });
   }
   if (path === "/api/shop/admin/config" && request.method === "POST") {
     const b = await body(request);
@@ -8806,6 +8948,24 @@ async function api(request, env, ctx) {
         await env.DB.prepare("INSERT INTO shop_cfg(k,v) VALUES('trk_tpl_name2',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(tk2).run();
       }
     }
+    if (b.store_type !== undefined) {
+      const st = String(b.store_type || "classic");
+      if (!Object.prototype.hasOwnProperty.call(SHOP_STORE_TYPES, st)) return json({ error: "Invalid store type" }, 400);
+      await env.DB.prepare("INSERT INTO shop_cfg(k,v) VALUES('store_type',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(st).run();
+      if (st !== "classic") await seedShopDummyProducts(env);
+      await shopInvalidateCatalog(env);
+    }
+    const shopBool = async (key, value) => { if (value !== undefined) await env.DB.prepare("INSERT INTO shop_cfg(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(key, value ? "1" : "0").run(); };
+    await shopBool("shop_auth_required", b.shop_auth_required);
+    await shopBool("pay_card_on", b.pay_card_on);
+    await shopBool("pay_upi_on", b.pay_upi_on);
+    await shopBool("pay_cod_on", b.pay_cod_on);
+    await shopBool("cart_recover_on", b.cart_recover_on);
+    if (b.cart_recover_minutes !== undefined) {
+      const mins = Math.max(1, Math.min(10080, Math.round(Number(b.cart_recover_minutes)) || 60));
+      await env.DB.prepare("INSERT INTO shop_cfg(k,v) VALUES('cart_recover_minutes',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(String(mins)).run();
+    }
+    if (b.store_type !== undefined || b.shop_auth_required !== undefined || b.pay_card_on !== undefined || b.pay_upi_on !== undefined || b.pay_cod_on !== undefined) await shopInvalidateCatalog(env);
     if (b.eta_note !== undefined) {
       await env.DB.prepare("INSERT INTO shop_cfg(k,v) VALUES('eta_note',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(String(b.eta_note || "").trim().slice(0, 300)).run();
     }
@@ -22103,6 +22263,7 @@ function shopAdminInit(c,mode){
     '<!--W--><div style="background:#f0fdf4;border:1px solid #86efac;border-radius:10px;padding:12px 14px;margin:10px 0"><b style="font-size:13px">Website link</b><p class="muted" style="font-size:12px;margin:4px 0 8px">Share this link with customers.</p><div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center"><input id="shopLink" readonly style="flex:1;min-width:200px;font-size:12px" onclick="this.select()"><button type="button" class="small" onclick="shopCopyLink()">Copy Link</button> <a class="small" href="/shop" target="_blank" style="padding:6px 10px">Open</a></div><span id="shopLinkMsg" class="muted" style="font-size:11px"></span></div>'+
     '<!--W--><div style="background:#eef2ff;border:1px solid #a5b4fc;border-radius:10px;padding:12px 14px;margin:10px 0"><b style="font-size:13px">Website language picker</b><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px"><label style="display:flex;gap:6px;align-items:center"><input id="lgOn" type="checkbox"> Show language picker (Tamil, Malayalam, Telugu, Kannada, English)</label> <button type="button" class="small" onclick="shopEtaSave()">Save</button></div><p class="muted" style="font-size:12px;margin:6px 0 0">ON: the picker button and first-visit language sheet are shown and the site translates. OFF: the picker is hidden and the site stays in English with the existing Tamil lines, as before.</p></div>'+
     '<!--S--><div style="background:#fff7ed;border:1px solid #fdba74;border-radius:10px;padding:12px 14px;margin:10px 0"><b style="font-size:13px">COD safety WhatsApp templates (reduce returns)</b><p class="muted" style="font-size:12px;margin:4px 0 6px">Order received templates (no buttons, order is confirmed automatically). Leave both empty to send the normal text message. Delivery reminder is sent when you set an order to Out for Delivery. Re-attempt message is sent when you set Undelivered.</p><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">Confirm (offer / combo orders) <input id="cfN" style="width:150px" placeholder="cod_order_confirm"> Confirm (custom design orders, with design picture) <input id="cfD" style="width:150px" placeholder="cod_order_confirm_design"> Delivery reminder <input id="dlN" style="width:150px" placeholder="cod_delivery_reminder"> Re-attempt <input id="raN" style="width:150px" placeholder="cod_reattempt"> Lang <input id="orL" style="width:60px" value="en_US"> <button type="button" class="small" onclick="shopEtaSave()">Save</button></div></div>'+
+    '<div style="background:#f5f3ff;border:1px solid #c4b5fd;border-radius:10px;padding:12px 14px;margin:10px 0"><b style="font-size:13px">Store type &amp; checkout</b><p class="muted" style="font-size:12px;margin:4px 0 8px">Classic keeps the existing frame shop. Vanthu Ecom Premium and General add editable test products, mobile/password login and Card, UPI or COD checkout.</p><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><select id="storeType"><option value="classic">Classic Frame Shop</option><option value="premium">Vanthu Ecom Premium</option><option value="general">General</option></select><label style="display:flex;gap:6px;align-items:center"><input id="shopAuthReq" type="checkbox"> Require mobile + password</label><label style="display:flex;gap:6px;align-items:center"><input id="payCard" type="checkbox"> Card</label><label style="display:flex;gap:6px;align-items:center"><input id="payUpi" type="checkbox"> UPI</label><label style="display:flex;gap:6px;align-items:center"><input id="payCod" type="checkbox"> COD</label><button type="button" class="small" onclick="shopEtaSave()">Save</button> <button type="button" class="small" onclick="shopSeedDummy()">Add / restore dummy products</button></div><div id="rzpStatus" class="muted" style="font-size:12px;margin-top:6px"></div></div>'+
     '<!--S--><div style="background:#f0fdf4;border:1px solid #86efac;border-radius:10px;padding:12px 14px;margin:10px 0"><b style="font-size:13px">COD charge</b><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px"><label style="display:flex;gap:6px;align-items:center"><input id="codOn" type="checkbox"> Add COD charge to Cash on Delivery orders</label> Rs <input id="codAmt" type="number" min="0" max="2000" style="width:80px"> <button type="button" class="small" onclick="shopEtaSave()">Save</button></div><p class="muted" style="font-size:12px;margin:6px 0 0">ON: customers see COD Charges and the amount is added to the total (the free shipping line is hidden). OFF: customers see the free shipping line and no charge is added.</p></div>'+
     '<div style="background:#eff6ff;border:1px solid #93c5fd;border-radius:10px;padding:12px 14px;margin:10px 0"><b style="font-size:13px">WhatsApp forms (Flow ID) for each number: Address form | Name &amp; Date form</b><div id="pvmFlowRows" style="margin-top:8px"><span class="muted" style="font-size:12px">Loading numbers...</span></div><div style="margin-top:8px"><button type="button" class="small" onclick="shopEtaSave()">Save</button></div><p class="muted" style="font-size:12px;margin:6px 0 0">A form works only on the number(s) of the WhatsApp account where it was created. Paste the published Flow ID next to that number. Address form empty: the customer gets the text format (Name, Door number, Street, Village, District, Pincode, Mobile number). Name &amp; Date form empty: the empty lines (Birthday Person name: / Birthday Date:) are sent. If a form fails, the text is sent.</p></div>'+
     '<!--W--><div style="background:#ecfdf5;border:1px solid #6ee7b7;border-radius:10px;padding:12px 14px;margin:10px 0"><b style="font-size:13px">Website \\'Order on WhatsApp\\' number</b><p class="muted" style="font-size:12px;margin:4px 0 8px">All "Order on WhatsApp" / chat links on the website go to this number. Leave empty to use the default shop number.</p><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">+91 <input id="waNum" placeholder="7010379909" style="width:150px" maxlength="10"> <button type="button" class="small" onclick="shopEtaSave()">Save</button></div></div>'+
@@ -22110,7 +22271,7 @@ function shopAdminInit(c,mode){
     '<!--S--><div style="background:#f0fdf4;border:1px solid #86efac;border-radius:10px;padding:12px 14px;margin:10px 0"><b style="font-size:13px">Welcome message (new chat, e.g. from ads)</b><p class="muted" style="font-size:12px;margin:4px 0 8px">Sent automatically when a customer messages and none of your other automations replies. Use {link} for the website link.</p><label style="display:flex;gap:6px;align-items:center"><input id="welOn" type="checkbox"> Send welcome message</label><textarea id="welTxt" rows="5" style="width:100%;margin-top:8px"></textarea><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px"><span>Send again only after</span><input id="welDays" type="number" min="1" max="90" style="width:70px"><span>days</span><button type="button" class="small" onclick="shopWelSave()">Save</button><span id="welMsg" class="muted" style="font-size:12px"></span></div></div>'+
     '<!--S--><div style="background:#eff6ff;border:1px solid #93c5fd;border-radius:10px;padding:12px 14px;margin:10px 0"><b style="font-size:13px">Order confirmation WhatsApp template (for new customers)</b><p class="muted" style="font-size:12px;margin:4px 0 8px">Used only when the normal message cannot be sent. Variables: 1 = customer name, 2 = items (12x8 - 2 frames), 3 = total, 4 = order number. Leave name empty to turn off.</p><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">Template name <input id="tplN" placeholder="shop_booking_update" style="width:200px"> Language <input id="tplL" placeholder="en_US" style="width:80px"> <button type="button" class="small" onclick="shopEtaSave()">Save</button></div></div>'+
     '<!--S--><div style="background:#f5f3ff;border:1px solid #c4b5fd;border-radius:10px;padding:12px 14px;margin:10px 0"><b style="font-size:13px">Meta Pixel (website ads tracking)</b><p class="muted" style="font-size:12px;margin:4px 0 8px">Paste your Pixel / Dataset ID (numbers only). The website then sends PageView, ViewContent, AddToCart, InitiateCheckout and Purchase. Purchase is also sent from the server for better ad results. Uses the same META_CAPI_TOKEN as before. Test code is optional: paste it from Events Manager Test Events while testing, then clear it.</p><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">Pixel ID <input id="pxId" placeholder="1234567890123456" style="width:190px"> Test code <input id="pxT" placeholder="TEST12345" style="width:110px"> <button type="button" class="small" onclick="shopEtaSave()">Save</button></div><div id="pxLast" class="muted" style="font-size:12px;margin-top:6px"></div></div>'+
-    '<!--S--><div style="background:#fff1f2;border:1px solid #fda4af;border-radius:10px;padding:12px 14px;margin:10px 0"><b style="font-size:13px">Abandoned carts (customers who typed their WhatsApp number but did not order)</b><p class="muted" style="font-size:12px;margin:4px 0 8px">Select the customers and send a WhatsApp reminder. Template variables: 1 = name, 2 = items, 3 = total. Put the shop link inside the template text.</p><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">Cart template name <input id="ctN" placeholder="cart_reminder" style="width:180px"> <button type="button" class="small" onclick="shopEtaSave()">Save name</button> <button type="button" class="small" onclick="cartLoad()">Load carts</button> <button type="button" class="small" onclick="cartSend()">Send reminder to selected</button> <span id="cartMsg" class="muted" style="font-size:12px"></span></div><div id="cartList" style="margin-top:8px"></div></div>'+
+    '<!--S--><div style="background:#fff1f2;border:1px solid #fda4af;border-radius:10px;padding:12px 14px;margin:10px 0"><b style="font-size:13px">Abandoned carts (approved WhatsApp template recovery)</b><p class="muted" style="font-size:12px;margin:4px 0 8px">Automatic recovery sends only after the admin-selected delay and only when the template is APPROVED in Meta. Template variables: 1 = name, 2 = items, 3 = total. You can also send manually to selected carts.</p><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px"><label style="display:flex;gap:6px;align-items:center"><input id="cartRecoverOn" type="checkbox"> Automatic recovery</label> After <input id="cartRecoverMins" type="number" min="1" max="10080" style="width:80px"> minutes from add to cart</div><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">Cart template name <input id="ctN" placeholder="cart_reminder" style="width:180px"> <button type="button" class="small" onclick="shopEtaSave()">Save name</button> <button type="button" class="small" onclick="cartLoad()">Load carts</button> <button type="button" class="small" onclick="cartSend()">Send reminder to selected</button> <span id="cartMsg" class="muted" style="font-size:12px"></span></div><div id="cartList" style="margin-top:8px"></div></div>'+
     '<!--S--><div style="background:#ecfeff;border:1px solid #67e8f9;border-radius:10px;padding:12px 14px;margin:10px 0"><b style="font-size:13px">Tracking number WhatsApp template</b><p class="muted" style="font-size:12px;margin:4px 0 8px">Sent when you save tracking numbers in Customers (new numbers only). Variables: 1 = name, 2 = tracking number, 3 = tracking link. Use {no} in the link to insert the tracking number. Leave the link empty for the India Post tracking page.</p><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">Template name <input id="tkN" placeholder="parcel_tracking_update" style="width:200px"> No-photo template <input id="tkN2" placeholder="tracking_no_photo" style="width:180px" title="Used for customers who have no frame photo. No header image. Same 3 variables."> Link <input id="tkL" placeholder="https://..." style="width:260px"> <button type="button" class="small" onclick="shopEtaSave()">Save</button></div></div>'+
     '<!--S--><h3>Order feedback (from website order page)</h3><div id="fbAdmin"><p class="muted">Loading...</p></div><h3>Customer Reviews</h3><p class="muted" style="font-size:12px">Reviews customers submit on the website. Only Approved ones are shown to customers.</p><div id="rvAdmin"><p class="muted">Loading...</p></div>'+
     '<hr style="margin:18px 0;border:0;border-top:1px solid #e5e7eb">'+
@@ -22208,11 +22369,15 @@ async function pvmFlowFill(map,dmap){
 function pvmDetGet(){if(!PVMF_OK)return undefined;var o={};Array.prototype.forEach.call(document.querySelectorAll('.pvmDetIn'),function(i){var v=String(i.value||'').replace(/[^0-9]/g,'');if(v)o[i.getAttribute('data-pn')]=v});return o}
 function pvmFlowGet(){if(!PVMF_OK)return undefined;var o={};Array.prototype.forEach.call(document.querySelectorAll('.pvmFlowIn'),function(i){var v=String(i.value||'').replace(/[^0-9]/g,'');if(v)o[i.getAttribute('data-pn')]=v});return o}
 async function shopEtaLoad(){
-  try{var d=await api('/shop/admin/config');document.getElementById('etaP').value=d.preview_days;document.getElementById('etaH').value=d.prev_hours||2;document.getElementById('etaS').value=d.start_hr==null?9:d.start_hr;document.getElementById('etaE').value=d.end_hr||19;document.getElementById('etaD').value=d.delivery_days;document.getElementById('waNum').value=(d.wa_number||'').replace(/^91/,'');document.getElementById('lgOn').checked=d.lang_on!==false;document.getElementById('codOn').checked=!!d.cod_on;document.getElementById('codAmt').value=d.cod_amt;pvmFlowFill(d.pvm_flow_map||{},d.pvm_det_flow_map||{});var etn=document.getElementById('etaNote');if(etn)etn.value=d.eta_note||'';document.getElementById('cfN').value=d.conf_tpl_name||'';document.getElementById('cfD').value=d.conf_dz_tpl_name||'';document.getElementById('dlN').value=d.del_tpl_name||'';document.getElementById('raN').value=d.rea_tpl_name||'';document.getElementById('orL').value=d.ord_tpl_lang||'en_US';document.getElementById('tplN').value=d.tpl_name||'';document.getElementById('tplL').value=d.tpl_lang||'en_US';document.getElementById('pxId').value=d.pixel_id||'';document.getElementById('ctN').value=d.cart_tpl_name||'';document.getElementById('tkN').value=d.trk_tpl_name||'';document.getElementById('tkN2').value=d.trk_tpl_name2||'';document.getElementById('tkL').value=(d.trk_link&&d.trk_link.indexOf('indiapost.gov.in')<0)?d.trk_link:'';document.getElementById('pxT').value=d.pixel_test||'';document.getElementById('pxLast').textContent=d.pixel_last?('Last server Purchase: '+d.pixel_last):'';document.getElementById('etaMsg').textContent='Today: preview '+d.preview+', delivery '+d.delivery}catch(e){}
+  try{var d=await api('/shop/admin/config');document.getElementById('etaP').value=d.preview_days;document.getElementById('etaH').value=d.prev_hours||2;document.getElementById('etaS').value=d.start_hr==null?9:d.start_hr;document.getElementById('etaE').value=d.end_hr||19;document.getElementById('etaD').value=d.delivery_days;document.getElementById('waNum').value=(d.wa_number||'').replace(/^91/,'');document.getElementById('lgOn').checked=d.lang_on!==false;document.getElementById('codOn').checked=!!d.cod_on;document.getElementById('codAmt').value=d.cod_amt;document.getElementById('storeType').value=d.store_type||'classic';document.getElementById('shopAuthReq').checked=!!d.shop_auth_required;document.getElementById('payCard').checked=!!d.pay_card_on;document.getElementById('payUpi').checked=!!d.pay_upi_on;document.getElementById('payCod').checked=!!d.pay_cod_on;document.getElementById('cartRecoverOn').checked=!!d.cart_recover_on;document.getElementById('cartRecoverMins').value=d.cart_recover_minutes||60;document.getElementById('rzpStatus').textContent=d.razorpay_configured?'Razorpay is configured for Card and UPI.':'Add Razorpay keys in Master AutoPay settings to enable Card and UPI; COD works without them.';pvmFlowFill(d.pvm_flow_map||{},d.pvm_det_flow_map||{});var etn=document.getElementById('etaNote');if(etn)etn.value=d.eta_note||'';document.getElementById('cfN').value=d.conf_tpl_name||'';document.getElementById('cfD').value=d.conf_dz_tpl_name||'';document.getElementById('dlN').value=d.del_tpl_name||'';document.getElementById('raN').value=d.rea_tpl_name||'';document.getElementById('orL').value=d.ord_tpl_lang||'en_US';document.getElementById('tplN').value=d.tpl_name||'';document.getElementById('tplL').value=d.tpl_lang||'en_US';document.getElementById('pxId').value=d.pixel_id||'';document.getElementById('ctN').value=d.cart_tpl_name||'';document.getElementById('tkN').value=d.trk_tpl_name||'';document.getElementById('tkN2').value=d.trk_tpl_name2||'';document.getElementById('tkL').value=(d.trk_link&&d.trk_link.indexOf('indiapost.gov.in')<0)?d.trk_link:'';document.getElementById('pxT').value=d.pixel_test||'';document.getElementById('pxLast').textContent=d.pixel_last?('Last server Purchase: '+d.pixel_last):'';document.getElementById('etaMsg').textContent='Today: preview '+d.preview+', delivery '+d.delivery}catch(e){}
 }
 async function shopEtaSave(){
   var m=document.getElementById('etaMsg');
-  try{var d=await api('/shop/admin/config',{method:'POST',body:JSON.stringify({eta_note:(document.getElementById('etaNote')||{}).value,pvm_flow_map:pvmFlowGet(),pvm_det_flow_map:pvmDetGet(),wa_number:document.getElementById('waNum').value,preview_days:document.getElementById('etaP').value,prev_hours:document.getElementById('etaH').value,start_hr:document.getElementById('etaS').value,end_hr:document.getElementById('etaE').value,delivery_days:document.getElementById('etaD').value,lang_on:document.getElementById('lgOn').checked,cod_on:document.getElementById('codOn').checked,cod_amt:document.getElementById('codAmt').value,conf_tpl_name:document.getElementById('cfN').value,conf_dz_tpl_name:document.getElementById('cfD').value,del_tpl_name:document.getElementById('dlN').value,rea_tpl_name:document.getElementById('raN').value,ord_tpl_lang:document.getElementById('orL').value,tpl_name:document.getElementById('tplN').value,tpl_lang:document.getElementById('tplL').value,cart_tpl_name:document.getElementById('ctN').value,trk_tpl_name:document.getElementById('tkN').value,trk_tpl_name2:document.getElementById('tkN2').value,trk_link:document.getElementById('tkL').value,pixel_id:document.getElementById('pxId').value,pixel_test:document.getElementById('pxT').value})});m.textContent='Saved. Preview '+d.preview+', delivery '+d.delivery;shopSaveMark(true)}catch(e){m.textContent=e.message;shopSaveMark(false)}
+  try{var d=await api('/shop/admin/config',{method:'POST',body:JSON.stringify({store_type:document.getElementById('storeType').value,shop_auth_required:document.getElementById('shopAuthReq').checked,pay_card_on:document.getElementById('payCard').checked,pay_upi_on:document.getElementById('payUpi').checked,pay_cod_on:document.getElementById('payCod').checked,cart_recover_on:document.getElementById('cartRecoverOn').checked,cart_recover_minutes:document.getElementById('cartRecoverMins').value,eta_note:(document.getElementById('etaNote')||{}).value,pvm_flow_map:pvmFlowGet(),pvm_det_flow_map:pvmDetGet(),wa_number:document.getElementById('waNum').value,preview_days:document.getElementById('etaP').value,prev_hours:document.getElementById('etaH').value,start_hr:document.getElementById('etaS').value,end_hr:document.getElementById('etaE').value,delivery_days:document.getElementById('etaD').value,lang_on:document.getElementById('lgOn').checked,cod_on:document.getElementById('codOn').checked,cod_amt:document.getElementById('codAmt').value,conf_tpl_name:document.getElementById('cfN').value,conf_dz_tpl_name:document.getElementById('cfD').value,del_tpl_name:document.getElementById('dlN').value,rea_tpl_name:document.getElementById('raN').value,ord_tpl_lang:document.getElementById('orL').value,tpl_name:document.getElementById('tplN').value,tpl_lang:document.getElementById('tplL').value,cart_tpl_name:document.getElementById('ctN').value,trk_tpl_name:document.getElementById('tkN').value,trk_tpl_name2:document.getElementById('tkN2').value,trk_link:document.getElementById('tkL').value,pixel_id:document.getElementById('pxId').value,pixel_test:document.getElementById('pxT').value})});m.textContent='Saved. Preview '+d.preview+', delivery '+d.delivery;shopSaveMark(true)}catch(e){m.textContent=e.message;shopSaveMark(false)}
+}
+async function shopSeedDummy(){
+  var m=document.getElementById('etaMsg');if(m)m.textContent='Adding test products...';
+  try{var d=await api('/shop/admin/products/seed-dummy',{method:'POST',body:'{}'});if(m)m.textContent=d.added?'Added '+d.added+' editable test products':'Test products already exist';await shopLoad()}catch(e){if(m)m.textContent=e.message}
 }
 function shopSaveMark(done){
   Array.prototype.forEach.call(document.querySelectorAll('button[onclick="shopEtaSave()"]'),function(b){
@@ -22223,7 +22388,7 @@ function shopSaveMark(done){
 }
 if(!window.__svl){window.__svl=1;document.addEventListener('input',function(e){
   var id=e.target&&e.target.id;
-  if(['waNum','etaD','lgOn','codOn','codAmt','cfN','dlN','raN','orL','etaH','etaS','etaE','tplN','tplL','ctN','tkN','tkL','pxId','pxT'].indexOf(id)>=0)shopSaveMark(false);
+  if(['waNum','etaD','lgOn','codOn','codAmt','storeType','shopAuthReq','payCard','payUpi','payCod','cartRecoverOn','cartRecoverMins','cfN','dlN','raN','orL','etaH','etaS','etaE','tplN','tplL','ctN','tkN','tkL','pxId','pxT'].indexOf(id)>=0)shopSaveMark(false);
 })}
 async function shopLoadDesigns(){
   try{SHP.designs.frame=await api('/frame-designs')}catch(e){SHP.designs.frame=[]}
@@ -22449,7 +22614,7 @@ function shopRenderOrders(){
     return '<details data-id="'+o.id+'"'+(openIds[o.id]?' open':'')+' style="border:1px solid #e5e7eb;border-radius:10px;padding:10px 12px;margin-bottom:8px"><summary style="cursor:pointer;display:flex;gap:10px;flex-wrap:wrap;align-items:center;font-size:14px"><b>'+esc(o.order_no||'')+'</b><span>'+esc(o.name||'')+'</span><span class="muted">Rs '+o.total+'</span><span class="badge">'+esc(o.status)+'</span><span class="muted" style="font-size:12px">'+new Date(o.created_at*1000).toLocaleDateString('en-IN',{day:'numeric',month:'short'})+'</span></summary><div style="margin-top:8px"></div>'+
       '<div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap"><b>'+esc(o.order_no||'')+'</b> <span class="muted" style="font-size:12px">'+esc(o.pvc_id||'')+' | '+new Date(o.created_at*1000).toLocaleString()+(o.packed_at?' | Packed on '+rvDate(o.packed_at):'')+'</span></div>'+(cb?'<div style="margin:4px 0;font-size:12.5px">'+cb+'</div>':'')+
       '<div style="font-size:13px;margin:4px 0">'+esc(o.name||'')+' | '+esc(o.mobile)+'<br><span class="muted">'+esc(addr)+'</span></div>'+items+
-      '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:6px"><b>COD: Rs '+o.total+'</b>'+(tw?'<span class="muted" style="font-size:12px">Total weight: '+tw+' g</span>':'')+'<select onchange="shopOrderStatus('+o.id+',this.value)" style="width:auto">'+sts.map(function(s){return '<option'+(s===o.status?' selected':'')+'>'+s+'</option>'}).join('')+'</select>'+(o.note?'<span class="muted" style="font-size:12px">Note: '+esc(o.note)+'</span>':'')+'</div>'+
+      '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:6px"><b>'+esc(o.payment_method==='upi'?'UPI':o.payment_method==='card'?'Card':'COD')+': Rs '+o.total+(o.payment_method&&o.payment_method!=='cod'?' ('+esc(o.payment_status||'paid')+')':'')+'</b>'+(tw?'<span class="muted" style="font-size:12px">Total weight: '+tw+' g</span>':'')+'<select onchange="shopOrderStatus('+o.id+',this.value)" style="width:auto">'+sts.map(function(s){return '<option'+(s===o.status?' selected':'')+'>'+s+'</option>'}).join('')+'</select>'+(o.note?'<span class="muted" style="font-size:12px">Note: '+esc(o.note)+'</span>':'')+'</div>'+
       (o.conversation_id&&!isDone?'<div style="margin-top:8px;padding:8px 10px;background:#f0f9ff;border:1px dashed #7dd3fc;border-radius:8px;font-size:12.5px"><b>Send edited photo (WhatsApp template)</b><br><input type="file" accept="image/*" id="ef'+o.id+'" style="width:auto;max-width:210px"> Template <input id="et'+o.id+'" value="'+escAttr(shopEdTpl().n)+'" style="width:150px"> Lang <input id="el'+o.id+'" value="'+escAttr(shopEdTpl().l)+'" style="width:55px"> <button type="button" class="small" id="eb'+o.id+'" onclick="shopEditSend('+o.id+')">Send</button> <span id="em'+o.id+'" class="muted"></span><br><button type="button" class="small" style="margin-top:6px" onclick="shopReviewAsk('+o.id+',false)">Ask for review (WhatsApp)</button> <span id="rm'+o.id+'" class="muted"></span></div>':(o.conversation_id?'<div style="margin-top:8px"><button type="button" class="small" onclick="shopReviewAsk('+o.id+',false)">Ask for review (WhatsApp)</button> <span id="rm'+o.id+'" class="muted"></span></div>':''))+'</details>';
   }).join('');
   if(!list.length)el.innerHTML=fbar+'<p class="muted">No orders here.</p>';
@@ -27101,6 +27266,38 @@ async function shopCapiPurchase(env, o) {
   } catch (e) { await setLast((o && o.orderNo) + ": ERROR " + String((e && e.message) || e)); }
 }
 
+async function runShopCartRecovery(env) {
+ const store = await shopStoreCfg(env);
+ if (!store.recoveryOn) return { skipped: true, reason: "disabled" };
+ const cfg = await shopTplCfg(env);
+ if (!cfg.cart) return { skipped: true, reason: "template_required" };
+ const tpl = await env.DB.prepare("SELECT name,language FROM templates WHERE name=? AND status='APPROVED' ORDER BY id DESC LIMIT 1").bind(cfg.cart).first();
+ if (!tpl) return { skipped: true, reason: "template_not_approved" };
+ const number = await shopNumber(env);
+ if (!number) return { skipped: true, reason: "number_required" };
+ const cutoff = now() - store.recoveryMinutes * 60;
+ const rows = (await env.DB.prepare("SELECT * FROM shop_carts WHERE status='open' AND updated_at<=? ORDER BY updated_at ASC LIMIT 10").bind(cutoff).all()).results || [];
+ let sent = 0, failed = 0;
+ for (const row of rows) {
+  const claim = await env.DB.prepare("UPDATE shop_carts SET status='sending',updated_at=? WHERE id=? AND status='open'").bind(now(), row.id).run();
+  if (claim && claim.meta && claim.meta.changes === 0) continue;
+  try {
+   const { customer, conversation } = await getConversation(env, "91" + row.mobile, number.phone_number_id, String(row.name || "").slice(0, 80), null);
+   await env.DB.prepare("UPDATE customers SET opted_in=1 WHERE id=? AND (opted_out IS NULL OR opted_out=0)").bind(customer.id).run();
+   const P = t => ({ type: "text", text: String(t).replace(/[\r\n\t]+/g, " ").replace(/ {2,}/g, " ").trim().slice(0, 900) || "-" });
+   const comps = [{ type: "body", parameters: [P(row.name || "there"), P(shopItemsSummary(shopParseJson(row.items_json, []))), P(row.total)] }];
+   await sendOutbound(env, conversation.id, "template", { name: tpl.name, language: tpl.language || cfg.lang, components: comps }, { automated: true });
+   await env.DB.prepare("UPDATE shop_carts SET status='sent',sent_at=? WHERE id=?").bind(now(), row.id).run();
+   sent++;
+  } catch (e) {
+   failed++;
+   try { await env.DB.prepare("UPDATE shop_carts SET status='open',updated_at=? WHERE id=?").bind(now(), row.id).run(); } catch (e2) {}
+   console.log("SHOP_CART_RECOVERY_ERROR " + String((e && e.message) || e));
+  }
+ }
+ return { sent, failed };
+}
+
 async function shopTplCfg(env) {
   let name = "", lang = "en_US", cart = "", trk = "", trk2 = "", link = "";
   try {
@@ -29185,8 +29382,154 @@ async function shopLangOn(env) {
   return true;
 }
 
+const SHOP_STORE_TYPES = {
+ classic: { label: "Classic Frame Shop" },
+ premium: { label: "Vanthu Ecom Premium" },
+ general: { label: "General" }
+};
+async function shopStoreCfg(env) {
+ let type = "classic", authRequired = false, recoveryOn = false, recoveryMinutes = 60;
+ let cardOn = false, upiOn = false, codOn = true;
+ try {
+  const rows = (await env.DB.prepare("SELECT k,v FROM shop_cfg WHERE k IN ('store_type','shop_auth_required','cart_recover_on','cart_recover_minutes','pay_card_on','pay_upi_on','pay_cod_on')").all()).results || [];
+  const vals = {};
+  rows.forEach(r => { vals[r.k] = String(r.v == null ? "" : r.v); });
+  if (Object.prototype.hasOwnProperty.call(SHOP_STORE_TYPES, vals.store_type)) type = vals.store_type;
+  const ecommerce = type !== "classic";
+  authRequired = vals.shop_auth_required === undefined ? ecommerce : vals.shop_auth_required === "1";
+  recoveryOn = vals.cart_recover_on === undefined ? ecommerce : vals.cart_recover_on === "1";
+  const mins = Math.round(Number(vals.cart_recover_minutes));
+  recoveryMinutes = Number.isFinite(mins) && mins >= 1 && mins <= 10080 ? mins : 60;
+  cardOn = vals.pay_card_on === undefined ? ecommerce : vals.pay_card_on === "1";
+  upiOn = vals.pay_upi_on === undefined ? ecommerce : vals.pay_upi_on === "1";
+  codOn = vals.pay_cod_on === undefined ? true : vals.pay_cod_on === "1";
+ } catch (e) {}
+ return { type, label: SHOP_STORE_TYPES[type].label, authRequired, recoveryOn, recoveryMinutes, payment: { card: cardOn, upi: upiOn, cod: codOn } };
+}
+function shopRazorpayEnv(env) {
+ return { keyId: String((env && env.RAZORPAY_KEY_ID) || "").trim(), keySecret: String((env && env.RAZORPAY_KEY_SECRET) || "").trim() };
+}
+async function shopPaymentConfig(env, store) {
+ const rzp = shopRazorpayEnv(env), configured = !!(rzp.keyId && rzp.keySecret);
+ return {
+  configured,
+  keyId: configured ? rzp.keyId : "",
+  methods: store.type === "classic" ? [
+   { id: "cod", label: "Cash on Delivery (COD)", available: !!store.payment.cod }
+  ] : [
+   { id: "card", label: "Card", available: !!(store.payment.card && configured) },
+   { id: "upi", label: "UPI", available: !!(store.payment.upi && configured) },
+   { id: "cod", label: "Cash on Delivery (COD)", available: !!store.payment.cod }
+  ]
+ };
+}
+async function shopInvalidateCatalog(env) {
+ try { await caches.default.delete(shopCatCacheKey(env)); } catch (e) {}
+}
+function shopDummyCatalog() {
+ const rows = [
+  ["Premium Cotton T-Shirt", "Everyday cotton t-shirt for test orders", [["Standard",499,699],["Large",549,749]]],
+  ["Classic Sneakers", "Comfortable test-order footwear", [["UK 6",1299,1599],["UK 8",1399,1699],["UK 10",1499,1799]]],
+  ["Wireless Headphones", "Bluetooth headphones with charging case", [["Black",899,1199],["Blue",949,1249]]],
+  ["Smart Watch", "Digital watch for test orders", [["42mm",1999,2499],["44mm",2299,2799]]],
+  ["Travel Backpack", "Water resistant college and travel bag", [["20L",799,999],["32L",999,1299]]],
+  ["Coffee Mug Set", "Set of two ceramic coffee mugs", [["Set of 2",349,499],["Set of 4",599,799]]],
+  ["Canvas Tote Bag", "Reusable everyday canvas bag", [["Natural",249,349],["Black",279,379]]],
+  ["Mobile Phone Cover", "Protective phone cover for test orders", [["Small",199,299],["Large",249,349]]]
+ ];
+ return rows.map((r, i) => ({
+  key: "demo-" + (i + 1), name: r[0], description: r[1] + ". Editable dummy product for test orders.",
+  options: r[2].map((o, j) => ({ label: o[0], price: o[1], mrp: o[2], photos: 0, sku: "DEMO-" + (i + 1) + "-" + (j + 1), stock: 100, weight: 0, l: 0, b: 0, h: 0 }))
+ }));
+}
+async function seedShopDummyProducts(env) {
+ let added = 0;
+ const t = now();
+ for (const [i, d] of shopDummyCatalog().entries()) {
+  const exists = await env.DB.prepare("SELECT id FROM shop_products WHERE dummy_key=?").bind(d.key).first();
+  if (exists) continue;
+  await env.DB.prepare("INSERT INTO shop_products(name,category,description,image_key,images_json,options_json,photos_needed,design_kind,design_id,offer_zone,show_mrp,featured,active,sort,created_at,updated_at,dummy_key) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)").bind(d.name,"Test Products",d.description,null,"[]",JSON.stringify(d.options),0,null,null,0,1,i<4?1:0,1,100+i,t,t,d.key).run();
+  added++;
+ }
+ if (added) await shopInvalidateCatalog(env);
+ return added;
+}
+function shopRequestToken(request) {
+ const cookieToken = cookies(request).pv_shop_session;
+ if (cookieToken) return cookieToken;
+ const h = String(request.headers.get("authorization") || "");
+ return h.toLowerCase().startsWith("bearer ") ? h.slice(7).trim() : "";
+}
+async function shopTokenHash(env, raw) {
+ return (env && env.__TENANT_SLUG ? String(env.__TENANT_SLUG) + ":" : "") + await sha256(raw);
+}
+async function shopCustomerForRequest(request, env) {
+ const raw = shopRequestToken(request);
+ if (!raw) return null;
+ const id = await shopTokenHash(env, raw);
+ return await env.DB.prepare("SELECT c.* FROM shop_customer_sessions s JOIN shop_customers c ON c.id=s.customer_id WHERE s.token_hash=? AND s.expires_at>?").bind(id, now()).first() || null;
+}
+async function shopCreateShopSession(env, customerId) {
+ const raw = crypto.randomUUID() + crypto.randomUUID();
+ await env.DB.prepare("INSERT INTO shop_customer_sessions(token_hash,customer_id,expires_at,created_at) VALUES(?,?,?,?)").bind(await shopTokenHash(env, raw), customerId, now() + 2592000, now()).run();
+ return raw;
+}
+function shopSessionCookie(raw) {
+ return "pv_shop_session=" + encodeURIComponent(raw) + "; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=2592000";
+}
+function shopClearSessionCookie() {
+ return "pv_shop_session=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Lax";
+}
+function shopCustomerOut(c) {
+ return { id: c.id, mobile: c.mobile, name: c.name };
+}
+async function shopHmacHex(secret, message) {
+ const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(String(secret || "")), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+ const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(String(message || "")));
+ return [...new Uint8Array(sig)].map(b => b.toString(16).padStart(2, "0")).join("");
+}
+async function shopRazorpayFetch(env, path, method = "GET", payload = null) {
+ const rzp = shopRazorpayEnv(env);
+ if (!rzp.keyId || !rzp.keySecret) throw new Error("Online payment is not configured");
+ const r = await fetch("https://api.razorpay.com/v1" + path, {
+  method,
+  headers: { authorization: "Basic " + btoa(rzp.keyId + ":" + rzp.keySecret), "content-type": "application/json" },
+  body: payload ? JSON.stringify(payload) : undefined
+ });
+ const d = await r.json().catch(() => ({}));
+ if (!r.ok) throw new Error((d.error && d.error.description) || "Razorpay API error");
+ return d;
+}
+async function shopVerifyShopPayment(env, b, customer) {
+ try {
+  const orderId = String(b.razorpay_order_id || "").trim(), paymentId = String(b.razorpay_payment_id || "").trim(), signature = String(b.razorpay_signature || "").trim().toLowerCase();
+  if (!orderId || !paymentId || !/^[a-f0-9]{64}$/.test(signature)) return { error: "Payment verification details are missing" };
+  const intent = await env.DB.prepare("SELECT * FROM shop_payment_intents WHERE razorpay_order_id=?").bind(orderId).first();
+  if (!intent) return { error: "Payment order not found" };
+  const alreadyPaid = intent.status === "paid" && !!intent.order_no;
+  if (!alreadyPaid && !["created", "verified"].includes(intent.status)) return { error: "Payment order is not active" };
+  if (String(intent.payment_method) !== String(b.payment_method || "")) return { error: "Payment method does not match" };
+  const mobile = String(b.mobile || "").replace(/[^0-9]/g, "").slice(-10);
+  if (String(intent.mobile) !== mobile) return { error: "Payment belongs to a different mobile number" };
+  if (customer && Number(intent.customer_id) !== Number(customer.id)) return { error: "Payment belongs to a different customer" };
+  const rzp = shopRazorpayEnv(env);
+  if (!rzp.keySecret) return { error: "Online payment is not configured" };
+  const expected = await shopHmacHex(rzp.keySecret, orderId + "|" + paymentId);
+  if (expected.length !== signature.length || [...expected].some((c, i) => c !== signature[i])) return { error: "Invalid payment signature" };
+  if (alreadyPaid) return { already: true, intent };
+  const payment = await shopRazorpayFetch(env, "/payments/" + encodeURIComponent(paymentId), "GET");
+  if (String(payment.order_id || "") !== orderId || !["authorized", "captured"].includes(String(payment.status || ""))) return { error: "Payment is not approved" };
+  const paidMethod = String(payment.method || "").toLowerCase();
+  if (paidMethod && ((b.payment_method === "card" && paidMethod !== "card") || (b.payment_method === "upi" && paidMethod !== "upi"))) return { error: "Payment method does not match" };
+  if (Number(payment.amount) !== Number(intent.amount) || String(payment.currency || "INR") !== String(intent.currency || "INR")) return { error: "Payment amount does not match" };
+  return { intent, payment };
+ } catch (e) {
+  return { error: "Could not verify online payment. Please try again." };
+ }
+}
+
 async function shopCodCfg(env) {
-  let on = true, amt = 57;
+  let on = (await shopStoreCfg(env)).type === "classic", amt = 57;
   try {
     const rows = (await env.DB.prepare("SELECT k,v FROM shop_cfg WHERE k IN ('cod_on','cod_amt')").all()).results || [];
     rows.forEach(r => { if (r.k === "cod_on") on = String(r.v) === "1"; if (r.k === "cod_amt") { const n = Math.round(Number(r.v)); if (n >= 0 && n <= 2000) amt = n; } });
@@ -29313,6 +29656,7 @@ function shopProductOut(r, design) {
   const keys = [r.image_key].concat(Array.isArray(extra) ? extra : []).filter(Boolean);
   const imgs = keys.map(k => "/media/pub/" + k);
   if (design && design.thumb && !imgs.length) imgs.push(design.thumb);
+  if (!imgs.length && r.dummy_key) imgs.push("data:image/svg+xml;charset=UTF-8," + encodeURIComponent("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"600\" height=\"400\"><rect width=\"600\" height=\"400\" fill=\"#f1f5f9\"/><text x=\"300\" y=\"205\" text-anchor=\"middle\" font-family=\"Arial\" font-size=\"28\" fill=\"#64748b\">Test Product</text></svg>"));
   return {
     id: r.id, name: r.name, category: r.category || "Other", description: r.description || "",
     image: imgs[0] || "", images: imgs, options: sOpts.map(o => ({ label: o.label, price: o.price, mrp: r.show_mrp ? o.mrp : 0, pop: !!o.pop, photos: o.photos, left: (o.stock !== null && o.stock !== undefined && o.stock <= 5) ? o.stock : null })),
@@ -29459,7 +29803,7 @@ async function shopSeoRoute(env, path) {
 
 function shopPublicPathOk(path) {
   return path === "/privacy" || path === "/privacy-policy" || path === "/data-deletion" || path === "/robots.txt" || path === "/sitemap.xml" || path.startsWith("/product/") || path.startsWith("/collection/") ||
-    path.startsWith("/media/pub/") || path.startsWith("/api/indiapost/webhook") || path === "/api/shop/catalog" || path === "/api/shop/order" ||
+    path.startsWith("/media/pub/") || path.startsWith("/api/indiapost/webhook") || path === "/api/shop/catalog" || path === "/api/shop/order" || path === "/api/shop/auth/register" || path === "/api/shop/auth/login" || path === "/api/shop/auth/me" || path === "/api/shop/auth/logout" ||
     path === "/api/shop/upload" || path === "/api/shop/custom-design" || path === "/api/shop/track" || path === "/api/shop/cart-save" || path === "/api/shop/recent-buyers" || path === "/api/shop/reviews" || path === "/api/shop/review" || path === "/api/shop/review-photo" || path === "/api/shop/feedback" || path === "/api/shop/hit" || path === "/api/shop/wa-click" ||
     path === "/design" || path === "/frame" || path === "/api/frame-designs" || path === "/api/custom-templates";
 }
@@ -29823,7 +30167,7 @@ footer{margin-top:50px;padding:36px 0 20px}
 <div id="hbar"><small>Cash on Delivery<br>Preview first, print after your approval</small><button class="btn" onclick="PKM=1;go(&#39;/shop&#39;)">Choose Your Product</button></div>
 <div id="sbar"><div><small style="color:var(--mut);font-size:11px">Total</small><br><b id="sbp"></b></div><button class="btn" onclick="sbGo()">Order on WhatsApp</button></div>
 <script>
-var CAT=null, WA='', CART=[], PICK={}, APPEL=document.getElementById('app');
+var CAT=null, WA='', CART=[], PICK={}, SHOP_USER=null, APPEL=document.getElementById('app');
 var WAM=0, CDS=[];
 var TD={"Cash on Delivery only":["கேஷ் ஆன் டெலிவரி மட்டும்","ക്യാഷ് ഓൺ ഡെലിവറി മാത്രം","క్యాష్ ఆన్ డెలివరీ మాత్రమే","ಕ್ಯಾಷ್ ಆನ್ ಡೆಲಿವರಿ ಮಾತ್ರ"],"No online payment needed. Pay in cash when your parcel reaches you.":["ஆன்லைன் பணம் செலுத்த வேண்டாம். பார்சல் கைக்கு வந்ததும் பணமாக செலுத்துங்கள்.","ഓൺലൈൻ പേയ്മെന്റ് വേണ്ട. പാഴ്സൽ കൈയിൽ കിട്ടുമ്പോൾ പണമായി നൽകുക.","ఆన్‌లైన్ చెల్లింపు అవసరం లేదు. పార్శిల్ చేతికి వచ్చాక నగదు చెల్లించండి.","ಆನ್‌ಲೈನ್ ಪಾವತಿ ಬೇಡ. ಪಾರ್ಸೆಲ್ ಕೈ ಸೇರಿದಾಗ ನಗದು ಪಾವತಿಸಿ."],"No online payment needed":["ஆன்லைன் பணம் தேவையில்லை","ഓൺലൈൻ പേയ്മെന്റ് വേണ്ട","ఆన్‌లైన్ చెల్లింపు అవసరం లేదు","ಆನ್‌ಲೈನ್ ಪಾವತಿ ಬೇಡ"],"Photo Frames & Gifts":["போட்டோ ஃப்ரேம் & பரிசுகள்","ഫോട്ടോ ഫ്രെയിമുകളും ഗിഫ്റ്റുകളും","ఫోటో ఫ్రేములు & గిఫ్ట్‌లు","ಫೋಟೋ ಫ್ರೇಮ್ & ಗಿಫ್ಟ್"],"Home":["முகப்பு","ഹോം","హోమ్","ಮುಖಪುಟ"],"All Products":["அனைத்து பொருட்கள்","എല്ലാ ഉൽപ്പന്നങ്ങളും","అన్ని ఉత్పత్తులు","ಎಲ್ಲಾ ಉತ್ಪನ್ನಗಳು"],"Offer Zone":["சலுகை பகுதி","ഓഫർ സോൺ","ఆఫర్ జోన్","ಆಫರ್ ಝೋನ್"],"Special Offers":["சிறப்பு சலுகைகள்","പ്രത്യേക ഓഫറുകൾ","ప్రత్యేక ఆఫర్లు","ವಿಶೇಷ ಆಫರ್‌ಗಳು"],"Track Order":["ஆர்டர் டிராக்","ഓർഡർ ട്രാക്ക്","ఆర్డర్ ట్రాక్","ಆರ್ಡರ್ ಟ್ರ್ಯಾಕ್"],"Reviews":["மதிப்புரைகள்","റിവ്യൂകൾ","రివ్యూలు","ವಿಮರ್ಶೆಗಳು"],"FAQ":["கேள்விகள்","ചോദ്യങ്ങൾ","ప్రశ్నలు","ಪ್ರಶ್ನೆಗಳು"],"Contact":["தொடர்புக்கு","ബന്ധപ്പെടുക","సంప్రదించండి","ಸಂಪರ್ಕಿಸಿ"],"Cart":["கார்ட்","കാർട്ട്","కార్ట్","ಕಾರ್ಟ್"],"Search frames, calendars...":["ஃப்ரேம், காலண்டர் தேடுங்கள்...","ഫ്രെയിമുകൾ, കലണ്ടറുകൾ തിരയുക...","ఫ్రేములు, క్యాలెండర్లు వెతకండి...","ಫ್ರೇಮ್, ಕ್ಯಾಲೆಂಡರ್ ಹುಡುಕಿ..."],"Search":["தேடு","തിരയുക","వెతకండి","ಹುಡುಕಿ"],"Chat Support":["சாட் சப்போர்ட்","ചാറ്റ് സപ്പോർട്ട്","చాట్ సపోర్ట్","ಚಾಟ್ ಸಪೋರ್ಟ್"],"Turn your favourite photos into beautiful frames":["உங்கள் விருப்பமான போட்டோக்களை அழகான ஃப்ரேமாக மாற்றுங்கள்","നിങ്ങളുടെ ഇഷ്ടപ്പെട്ട ഫോട്ടോകൾ മനോഹരമായ ഫ്രെയിമുകളാക്കൂ","మీకు ఇష్టమైన ఫోటోలను అందమైన ఫ్రేములుగా మార్చుకోండి","ನಿಮ್ಮ ಇಷ್ಟದ ಫೋಟೋಗಳನ್ನು ಸುಂದರ ಫ್ರೇಮ್‌ಗಳಾಗಿ ಮಾಡಿ"],"Send us your photos, we design, print, frame and deliver to your door. Pay only when you receive. #% Cash on Delivery.":["உங்கள் போட்டோக்களை அனுப்புங்கள்; நாங்கள் டிசைன் செய்து, பிரிண்ட் செய்து, ஃப்ரேம் போட்டு உங்கள் வீட்டுக்கே டெலிவரி செய்வோம். கைக்கு வந்த பிறகு மட்டும் பணம் செலுத்துங்கள். 100% கேஷ் ஆன் டெலிவரி.","നിങ്ങളുടെ ഫോട്ടോകൾ അയക്കൂ; ഞങ്ങൾ ഡിസൈൻ ചെയ്ത് പ്രിന്റ് ചെയ്ത് ഫ്രെയിം ചെയ്ത് നിങ്ങളുടെ വീട്ടുപടിക്കൽ എത്തിക്കും. കിട്ടിയതിന് ശേഷം മാത്രം പണം നൽകിയാൽ മതി. 100% ക്യാഷ് ഓൺ ഡെലിവറി.","మీ ఫోటోలు పంపండి; మేము డిజైన్ చేసి, ప్రింట్ చేసి, ఫ్రేమ్ చేసి మీ ఇంటి వద్దకే డెలివరీ చేస్తాం. అందుకున్నాకే చెల్లించండి. 100% క్యాష్ ఆన్ డెలివరీ.","ನಿಮ್ಮ ಫೋಟೋಗಳನ್ನು ಕಳುಹಿಸಿ; ನಾವು ಡಿಸೈನ್ ಮಾಡಿ, ಪ್ರಿಂಟ್ ಮಾಡಿ, ಫ್ರೇಮ್ ಮಾಡಿ ನಿಮ್ಮ ಮನೆ ಬಾಗಿಲಿಗೆ ತಲುಪಿಸುತ್ತೇವೆ. ಸಿಕ್ಕ ನಂತರ ಮಾತ್ರ ಪಾವತಿಸಿ. 100% ಕ್ಯಾಷ್ ಆನ್ ಡೆಲಿವರಿ."],"உங்கள் நினைவுகள் — அழகான ஃப்ரேமில்":["=","നിങ്ങളുടെ ഓർമ്മകൾ — മനോഹരമായ ഫ്രെയിമിൽ","మీ జ్ఞాపకాలు — అందమైన ఫ్రేమ్‌లో","ನಿಮ್ಮ ನೆನಪುಗಳು — ಸುಂದರ ಫ್ರೇಮ್‌ನಲ್ಲಿ"],"Shop Now":["இப்போது வாங்குங்கள்","ഇപ്പോൾ വാങ്ങൂ","ఇప్పుడే కొనండి","ಈಗ ಖರೀದಿಸಿ"],"Pay when parcel arrives":["பார்சல் வந்ததும் பணம் செலுத்துங்கள்","പാഴ്സൽ എത്തുമ്പോൾ പണം നൽകുക","పార్శిల్ వచ్చాక చెల్లించండి","ಪಾರ್ಸೆಲ್ ಬಂದಾಗ ಪಾವತಿಸಿ"],"Made with your photos":["உங்கள் போட்டோக்களால் உருவாக்கப்படும்","നിങ്ങളുടെ ഫോട്ടോകൾ കൊണ്ട് നിർമ്മിച്ചത്","మీ ఫోటోలతో తయారు చేయబడినవి","ನಿಮ್ಮ ಫೋಟೋಗಳಿಂದ ತಯಾರಿಸಲಾಗುತ್ತದೆ"],"Personal and unique":["தனிப்பட்டது, தனித்துவமானது","വ്യക്തിപരവും സവിശേഷവും","వ్యక్తిగతం, ప్రత్యేకం","ವೈಯಕ್ತಿಕ ಮತ್ತು ವಿಶಿಷ್ಟ"],"Usually # to # days":["பொதுவாக # முதல் # நாட்கள்","സാധാരണ # മുതൽ # ദിവസം","సాధారణంగా # నుండి # రోజులు","ಸಾಮಾನ್ಯವಾಗಿ # ರಿಂದ # ದಿನಗಳು"],"Fast dispatch":["விரைவான அனுப்புதல்","വേഗത്തിലുള്ള ഡിസ്പാച്ച്","వేగంగా డిస్పాచ్","ವೇಗದ ರವಾನೆ"],"WhatsApp support":["வாட்ஸ்அப் உதவி","വാട്സ്ആപ്പ് സപ്പോർട്ട്","వాట్సాప్ సపోర్ట్","ವಾಟ್ಸಾಪ್ ಸಪೋರ್ಟ್"],"We update you on every step":["ஒவ்வொரு கட்டத்திலும் தகவல் தருவோம்","ഓരോ ഘട്ടത്തിലും ഞങ്ങൾ അറിയിക്കും","ప్రతి దశలో మీకు తెలియజేస్తాం","ಪ್ರತಿ ಹಂತದಲ್ಲೂ ನಿಮಗೆ ತಿಳಿಸುತ್ತೇವೆ"],"Shop by Category":["வகை வாரியாக வாங்குங்கள்","വിഭാഗം അനുസരിച്ച് വാങ്ങൂ","వర్గం వారీగా కొనండి","ವಿಭಾಗದ ಪ್ರಕಾರ ಖರೀದಿಸಿ"],"Pick what you love":["உங்களுக்கு பிடித்ததை தேர்ந்தெடுங்கள்","ഇഷ്ടമുള്ളത് തിരഞ്ഞെടുക്കൂ","మీకు నచ్చినది ఎంచుకోండి","ನಿಮಗಿಷ್ಟವಾದದ್ದನ್ನು ಆರಿಸಿ"],"Featured":["சிறப்பு பொருட்கள்","ഫീച്ചർ ചെയ്തത്","ప్రత్యేకం","ವಿಶೇಷ"],"Our customers love these":["எங்கள் வாடிக்கையாளர்கள் விரும்புபவை","ഞങ്ങളുടെ ഉപഭോക്താക്കൾക്ക് ഇഷ്ടപ്പെട്ടവ","మా కస్టమర్లు ఇష్టపడేవి","ನಮ್ಮ ಗ್ರಾಹಕರು ಇಷ್ಟಪಡುವವು"],"Customer Reviews":["வாடிக்கையாளர் மதிப்புரைகள்","ഉപഭോക്തൃ റിവ്യൂകൾ","కస్టమర్ రివ్యూలు","ಗ್ರಾಹಕರ ವಿಮರ್ಶೆಗಳು"],"Special combo offers - Cash on Delivery":["சிறப்பு காம்போ சலுகைகள் - கேஷ் ஆன் டெலிவரி","പ്രത്യേക കോംബോ ഓഫറുകൾ - ക്യാഷ് ഓൺ ഡെലിവറി","ప్రత్యేక కాంబో ఆఫర్లు - క్యాష్ ఆన్ డెలివరీ","ವಿಶೇಷ ಕಾಂಬೋ ಆಫರ್‌ಗಳು - ಕ್ಯಾಷ್ ಆನ್ ಡೆಲಿವರಿ"],"See all offers":["அனைத்து சலுகைகளும்","എല്ലാ ഓഫറുകളും കാണുക","అన్ని ఆఫర్లు చూడండి","ಎಲ್ಲಾ ಆಫರ್‌ಗಳನ್ನು ನೋಡಿ"],"Every order is Cash on Delivery":["ஒவ்வொரு ஆர்டரும் கேஷ் ஆன் டெலிவரி","എല്ലാ ഓർഡറുകളും ക്യാഷ് ഓൺ ഡെലിവറി","ప్రతి ఆర్డర్ క్యాష్ ఆన్ డెలివరీ","ಎಲ್ಲಾ ಆರ್ಡರ್‌ಗಳು ಕ್ಯಾಷ್ ಆನ್ ಡೆಲಿವರಿ"],"View all products":["அனைத்து பொருட்களையும் பார்க்க","എല്ലാ ഉൽപ്പന്നങ്ങളും കാണുക","అన్ని ఉత్పత్తులు చూడండి","ಎಲ್ಲಾ ಉತ್ಪನ್ನಗಳನ್ನು ನೋಡಿ"],"How it works":["எப்படி செயல்படுகிறது","എങ്ങനെ പ്രവർത്തിക്കുന്നു","ఎలా పనిచేస్తుంది","ಹೇಗೆ ಕೆಲಸ ಮಾಡುತ್ತದೆ"],"#. Choose":["#. தேர்வு செய்யுங்கள்","#. തിരഞ്ഞെടുക്കുക","#. ఎంచుకోండి","#. ಆಯ್ಕೆಮಾಡಿ"],"Pick product and size":["பொருள், அளவை தேர்வு செய்யுங்கள்","ഉൽപ്പന്നവും വലുപ്പവും തിരഞ്ഞെടുക്കുക","ఉత్పత్తి, సైజు ఎంచుకోండి","ಉತ್ಪನ್ನ ಮತ್ತು ಗಾತ್ರ ಆಯ್ಕೆಮಾಡಿ"],"#. Upload photos":["#. போட்டோக்களை பதிவேற்றுங்கள்","#. ഫോട്ടോകൾ അപ്‌ലോഡ് ചെയ്യുക","#. ఫోటోలు అప్‌లోడ్ చేయండి","#. ಫೋಟೋ ಅಪ್‌ಲೋಡ್ ಮಾಡಿ"],"Add your photos on the product page":["பொருள் பக்கத்தில் போட்டோக்களை சேர்க்கவும்","ഉൽപ്പന്ന പേജിൽ ഫോട്ടോകൾ ചേർക്കുക","ఉత్పత్తి పేజీలో ఫోటోలు జోడించండి","ಉತ್ಪನ್ನ ಪುಟದಲ್ಲಿ ಫೋಟೋ ಸೇರಿಸಿ"],"#. Place COD order":["#. COD ஆர்டர் செய்யுங்கள்","#. COD ഓർഡർ ചെയ്യുക","#. COD ఆర్డర్ చేయండి","#. COD ಆರ್ಡರ್ ಮಾಡಿ"],"Fill address, no payment now":["முகவரி கொடுங்கள், இப்போது பணம் இல்லை","വിലാസം നൽകുക, ഇപ്പോൾ പണം വേണ്ട","చిరునామా ఇవ్వండి, ఇప్పుడు చెల్లింపు లేదు","ವಿಳಾಸ ನೀಡಿ, ಈಗ ಪಾವತಿ ಇಲ್ಲ"],"#. Receive and pay":["#. பெற்று பணம் செலுத்துங்கள்","#. സ്വീകരിച്ച് പണം നൽകുക","#. అందుకుని చెల్లించండి","#. ಪಡೆದು ಪಾವತಿಸಿ"],"Pay cash to the delivery person":["டெலிவரி நபருக்கு பணமாக செலுத்துங்கள்","ഡെലിവറി ചെയ്യുന്നയാൾക്ക് പണം നൽകുക","డెలివరీ వ్యక్తికి నగదు ఇవ్వండి","ಡೆಲಿವರಿ ವ್ಯಕ್ತಿಗೆ ನಗದು ನೀಡಿ"],"From Rs #":["Rs # முதல்","Rs # മുതൽ","Rs # నుండి","Rs # ರಿಂದ"],"#% OFF":["#% தள்ளுபடி","#% ഓഫ്","#% తగ్గింపు","#% ರಿಯಾಯಿತಿ"],"#% off":["#% தள்ளுபடி","#% ഓഫ്","#% తగ్గింపు","#% ರಿಯಾಯಿತಿ"],"Out of stock":["கையிருப்பு இல்லை","സ്റ്റോക്ക് ഇല്ല","స్టాక్ లేదు","ಸ್ಟಾಕ್ ಇಲ್ಲ"],"Currently out of stock":["தற்போது கையிருப்பு இல்லை","നിലവിൽ സ്റ്റോക്ക് ഇല്ല","ప్రస్తుతం స్టాక్ లేదు","ಪ್ರಸ್ತುತ ಸ್ಟಾಕ್ ಇಲ್ಲ"],"Design online":["ஆன்லைனில் டிசைன்","ഓൺലൈൻ ഡിസൈൻ","ఆన్‌లైన్ డిజైన్","ಆನ್‌ಲೈನ್ ಡಿಸೈನ್"],"Cash on Delivery":["கேஷ் ஆன் டெலிவரி","ക്യാഷ് ഓൺ ഡെലിവറി","క్యాష్ ఆన్ డెలివరీ","ಕ್ಯಾಷ್ ಆನ್ ಡೆಲಿವರಿ"],"No products found.":["பொருட்கள் இல்லை.","ഉൽപ്പന്നങ്ങൾ കണ്ടെത്തിയില്ല.","ఉత్పత్తులు కనబడలేదు.","ಉತ್ಪನ್ನಗಳು ಕಂಡುಬಂದಿಲ್ಲ."],"# product(s) - Cash on Delivery":["# பொருட்கள் - கேஷ் ஆன் டெலிவரி","# ഉൽപ്പന്നങ്ങൾ - ക്യാഷ് ഓൺ ഡെലിവറി","# ఉత్పత్తులు - క్యాష్ ఆన్ డెలివరీ","# ಉತ್ಪನ್ನಗಳು - ಕ್ಯಾಷ್ ಆನ್ ಡೆಲಿವರಿ"],"Choose size":["அளவை தேர்வு செய்யுங்கள்","വലുപ്പം തിരഞ്ഞെടുക്കുക","సైజు ఎంచుకోండి","ಗಾತ್ರ ಆಯ್ಕೆಮಾಡಿ"],"Quantity":["எண்ணிக்கை","അളവ്","పరిమాణం","ಪ್ರಮಾಣ"],"Add to Cart":["கார்ட்டில் சேர்","കാർട്ടിൽ ചേർക്കുക","కార్ట్‌కు జోడించు","ಕಾರ್ಟ್‌ಗೆ ಸೇರಿಸಿ"],"Buy Now (COD)":["இப்போது வாங்கு (COD)","ഇപ്പോൾ വാങ്ങൂ (COD)","ఇప్పుడే కొను (COD)","ಈಗ ಖರೀದಿಸಿ (COD)"],"Customize Now":["இப்போது கஸ்டமைஸ் செய்","ഇപ്പോൾ കസ്റ്റമൈസ് ചെയ്യൂ","ఇప్పుడే కస్టమైజ్ చేయండి","ಈಗ ಕಸ್ಟಮೈಸ್ ಮಾಡಿ"],"Your design":["உங்கள் டிசைன்","നിങ്ങളുടെ ഡിസൈൻ","మీ డిజైన్","ನಿಮ್ಮ ಡಿಸೈನ್"],"Sample model":["மாதிரி மாடல்","സാമ്പിൾ മോഡൽ","నమూనా మోడల్","ಮಾದರಿ ಮಾಡೆಲ್"],"Only # left!":["இன்னும் # மட்டுமே உள்ளது!","# എണ്ണം മാത്രം ബാക്കി!","కేవలం # మిగిలాయి!","ಕೇವಲ # ಉಳಿದಿದೆ!"],"Estimated preview":["மதிப்பிடப்பட்ட முன்னோட்டம்","പ്രിവ്യൂ ലഭിക്കുന്ന ഏകദേശ സമയം","ప్రివ్యూ అంచనా","ಪ್ರಿವ್ಯೂ ಅಂದಾಜು"],"Estimated delivery date":["மதிப்பிடப்பட்ட டெலிவரி தேதி","ഡെലിവറി ഏകദേശ തീയതി","డెలివరీ అంచనా తేదీ","ಡೆಲಿವರಿ ಅಂದಾಜು ದಿನಾಂಕ"],"If you order today. Cash on Delivery.":["இன்று ஆர்டர் செய்தால். கேஷ் ஆன் டெலிவரி.","ഇന്ന് ഓർഡർ ചെയ്താൽ. ക്യാഷ് ഓൺ ഡെലിവറി.","ఈరోజు ఆర్డర్ చేస్తే. క్యాష్ ఆన్ డెలివరీ.","ಇಂದು ಆರ್ಡರ್ ಮಾಡಿದರೆ. ಕ್ಯಾಷ್ ಆನ್ ಡೆಲಿವರಿ."],"Send your photos for this offer. We will edit them and send the preview to your WhatsApp number.":["இந்த சலுகைக்கு உங்கள் போட்டோக்களை அனுப்புங்கள். நாங்கள் எடிட் செய்து முன்னோட்டத்தை உங்கள் வாட்ஸ்அப் எண்ணுக்கு அனுப்புவோம்.","ഈ ഓഫറിനായി നിങ്ങളുടെ ഫോട്ടോകൾ അയക്കൂ. ഞങ്ങൾ എഡിറ്റ് ചെയ്ത് പ്രിവ്യൂ നിങ്ങളുടെ വാട്സ്ആപ്പ് നമ്പറിലേക്ക് അയക്കും.","ఈ ఆఫర్ కోసం మీ ఫోటోలు పంపండి. మేము ఎడిట్ చేసి ప్రివ్యూను మీ వాట్సాప్ నంబర్‌కు పంపిస్తాం.","ಈ ಆಫರ್‌ಗಾಗಿ ನಿಮ್ಮ ಫೋಟೋಗಳನ್ನು ಕಳುಹಿಸಿ. ನಾವು ಎಡಿಟ್ ಮಾಡಿ ಪ್ರಿವ್ಯೂವನ್ನು ನಿಮ್ಮ ವಾಟ್ಸಾಪ್ ಸಂಖ್ಯೆಗೆ ಕಳುಹಿಸುತ್ತೇವೆ."],"See more":["மேலும் பார்க்க","കൂടുതൽ കാണുക","మరింత చూడండి","ಇನ್ನಷ್ಟು ನೋಡಿ"],"See less":["குறைவாக பார்க்க","കുറച്ച് കാണുക","తక్కువ చూడండి","ಕಡಿಮೆ ನೋಡಿ"],"Upload your photo":["உங்கள் போட்டோவை பதிவேற்றுங்கள்","നിങ്ങളുടെ ഫോട്ടോ അപ്‌ലോഡ് ചെയ്യുക","మీ ఫోటోను అప్‌లోడ్ చేయండి","ನಿಮ್ಮ ಫೋಟೋ ಅಪ್‌ಲೋಡ್ ಮಾಡಿ"],"Upload Photos #/#":["போட்டோ பதிவேற்று #/#","ഫോട്ടോ അപ്‌ലോഡ് #/#","ఫోటోలు అప్‌లోడ్ #/#","ಫೋಟೋ ಅಪ್‌ಲೋಡ್ #/#"],"#/# uploaded":["#/# பதிவேற்றப்பட்டது","#/# അപ്‌ലോഡ് ചെയ്തു","#/# అప్‌లోడ్ అయ్యాయి","#/# ಅಪ್‌ಲೋಡ್ ಆಗಿದೆ"],"Upload Photos: # photos for # frames":["போட்டோ பதிவேற்றம்: # ஃப்ரேம்களுக்கு # போட்டோக்கள்","ഫോട്ടോ അപ്‌ലോഡ്: # ഫ്രെയിമുകൾക്ക് # ഫോട്ടോകൾ","ఫోటో అప్‌లోడ్: # ఫ్రేములకు # ఫోటోలు","ಫೋಟೋ ಅಪ್‌ಲೋಡ್: # ಫ್ರೇಮ್‌ಗಳಿಗೆ # ಫೋಟೋಗಳು"],"Photo #":["போட்டோ #","ഫോട്ടോ #","ఫోటో #","ಫೋಟೋ #"],"Please upload # photos to continue.":["தொடர # போட்டோக்களை பதிவேற்றுங்கள்.","തുടരാൻ # ഫോട്ടോകൾ അപ്‌ലോഡ് ചെയ്യുക.","కొనసాగడానికి # ఫోటోలు అప్‌లోడ్ చేయండి.","ಮುಂದುವರಿಯಲು # ಫೋಟೋಗಳನ್ನು ಅಪ್‌ಲೋಡ್ ಮಾಡಿ."],"JPG or PNG. Choose clear, bright photos.":["JPG அல்லது PNG. தெளிவான, பிரகாசமான போட்டோக்களை தேர்வு செய்யுங்கள்.","JPG അല്ലെങ്കിൽ PNG. വ്യക്തവും തെളിച്ചമുള്ളതുമായ ഫോട്ടോകൾ തിരഞ്ഞെടുക്കുക.","JPG లేదా PNG. స్పష్టమైన, ప్రకాశవంతమైన ఫోటోలను ఎంచుకోండి.","JPG ಅಥವಾ PNG. ಸ್ಪಷ್ಟ, ಪ್ರಕಾಶಮಾನ ಫೋಟೋಗಳನ್ನು ಆರಿಸಿ."],"Message / text to print (optional)":["அச்சிட வேண்டிய செய்தி / வாசகம் (விருப்பம்)","പ്രിന്റ് ചെയ്യേണ്ട സന്ദേശം / വാചകം (ഓപ്ഷണൽ)","ప్రింట్ చేయాల్సిన సందేశం / టెక్స్ట్ (ఐచ్ఛికం)","ಮುದ್ರಿಸಬೇಕಾದ ಸಂದೇಶ / ಪಠ್ಯ (ಐಚ್ಛಿಕ)"],"Name, date or any instruction":["பெயர், தேதி அல்லது ஏதேனும் குறிப்பு","പേര്, തീയതി അല്ലെങ്കിൽ എന്തെങ്കിലും നിർദ്ദേശം","పేరు, తేదీ లేదా ఏదైనా సూచన","ಹೆಸರು, ದಿನಾಂಕ ಅಥವಾ ಯಾವುದೇ ಸೂಚನೆ"],"Your Cart":["உங்கள் கார்ட்","നിങ്ങളുടെ കാർട്ട്","మీ కార్ట్","ನಿಮ್ಮ ಕಾರ್ಟ್"],"Your cart is empty":["உங்கள் கார்ட் காலியாக உள்ளது","നിങ്ങളുടെ കാർട്ട് ശൂന്യമാണ്","మీ కార్ట్ ఖాళీగా ఉంది","ನಿಮ್ಮ ಕಾರ್ಟ್ ಖಾಲಿಯಾಗಿದೆ"],"Add a product to start your Cash on Delivery order.":["கேஷ் ஆன் டெலிவரி ஆர்டரை தொடங்க ஒரு பொருளை சேர்க்கவும்.","ക്യാഷ് ഓൺ ഡെലിവറി ഓർഡർ തുടങ്ങാൻ ഒരു ഉൽപ്പന്നം ചേർക്കുക.","క్యాష్ ఆన్ డెలివరీ ఆర్డర్ ప్రారంభించడానికి ఒక ఉత్పత్తిని జోడించండి.","ಕ್ಯಾಷ್ ಆನ್ ಡೆಲಿವರಿ ಆರ್ಡರ್ ಆರಂಭಿಸಲು ಒಂದು ಉತ್ಪನ್ನ ಸೇರಿಸಿ."],"Your custom design":["உங்கள் தனிப்பயன் டிசைன்","നിങ്ങളുടെ കസ്റ്റം ഡിസൈൻ","మీ కస్టమ్ డిజైన్","ನಿಮ್ಮ ಕಸ್ಟಮ್ ಡಿಸೈನ್"],"Remove":["நீக்கு","നീക്കം ചെയ്യുക","తొలగించు","ತೆಗೆದುಹಾಕಿ"],"Subtotal":["துணை மொத்தம்","ഉപമൊത്തം","ఉప మొత్తం","ಉಪಮೊತ್ತ"],"Payment":["பணம் செலுத்தும் முறை","പേയ്മെന്റ്","చెల్లింపు","ಪಾವತಿ"],"Payment:":["பணம் செலுத்தும் முறை:","പേയ്മെന്റ്:","చెల్లింపు:","ಪಾವತಿ:"],"Shipping":["ஷிப்பிங்","ഷിപ്പിംഗ്","షిప్పింగ్","ಶಿಪ್ಪಿಂಗ್"],"Total":["மொத்தம்","ആകെ","మొత్తం","ಒಟ್ಟು"],"Total to pay on delivery":["டெலிவரியில் செலுத்த வேண்டிய மொத்தம்","ഡെലിവറിയിൽ നൽകേണ്ട ആകെ തുക","డెలివరీ సమయంలో చెల్లించాల్సిన మొత్తం","ಡೆಲಿವರಿ ಸಮಯದಲ್ಲಿ ಪಾವತಿಸಬೇಕಾದ ಒಟ್ಟು"],"Total to pay on delivery:":["டெலிவரியில் செலுத்த வேண்டிய மொத்தம்:","ഡെലിവറിയിൽ നൽകേണ്ട ആകെ തുക:","డెలివరీ సమయంలో చెల్లించాల్సిన మొత్తం:","ಡೆಲಿವರಿ ಸಮಯದಲ್ಲಿ ಪಾವತಿಸಬೇಕಾದ ಒಟ್ಟು:"],"Pay on delivery":["டெலிவரியில் செலுத்த","ഡെലിവറിയിൽ നൽകേണ്ടത്","డెలివరీలో చెల్లించాలి","ಡೆಲಿವರಿಯಲ್ಲಿ ಪಾವತಿ"],"Cash on Delivery only. You pay when the parcel reaches you.":["கேஷ் ஆன் டெலிவரி மட்டுமே. பார்சல் கைக்கு வந்ததும் பணம் செலுத்துங்கள்.","ക്യാഷ് ഓൺ ഡെലിവറി മാത്രം. പാഴ്സൽ കിട്ടുമ്പോൾ പണം നൽകുക.","క్యాష్ ఆన్ డెలివరీ మాత్రమే. పార్శిల్ వచ్చాక చెల్లించండి.","ಕ್ಯಾಷ್ ಆನ್ ಡೆಲಿವರಿ ಮಾತ್ರ. ಪಾರ್ಸೆಲ್ ಬಂದಾಗ ಪಾವತಿಸಿ."],"Proceed to Checkout":["செக்அவுட் செல்லுங்கள்","ചെക്ക്ഔട്ടിലേക്ക് പോകുക","చెక్అవుట్‌కు వెళ్లండి","ಚೆಕ್‌ಔಟ್‌ಗೆ ಮುಂದುವರಿಯಿರಿ"],"Add more products":["மேலும் பொருட்களை சேர்க்க","കൂടുതൽ ഉൽപ്പന്നങ്ങൾ ചേർക്കുക","మరిన్ని ఉత్పత్తులు జోడించండి","ಇನ್ನಷ್ಟು ಉತ್ಪನ್ನಗಳನ್ನು ಸೇರಿಸಿ"],"Checkout":["செக்அவுட்","ചെക്ക്ഔട്ട്","చెక్అవుట్","ಚೆಕ್‌ಔಟ್"],"Cash on Delivery - no payment now":["கேஷ் ஆன் டெலிவரி - இப்போது பணம் இல்லை","ക്യാഷ് ഓൺ ഡെലിവറി - ഇപ്പോൾ പണം വേണ്ട","క్యాష్ ఆన్ డెలివరీ - ఇప్పుడు చెల్లింపు లేదు","ಕ್ಯಾಷ್ ಆನ್ ಡೆಲಿವರಿ - ಈಗ ಪಾವತಿ ಇಲ್ಲ"],"Use your last address?":["உங்கள் முந்தைய முகவரியை பயன்படுத்தவா?","നിങ്ങളുടെ കഴിഞ്ഞ വിലാസം ഉപയോഗിക്കട്ടെ?","మీ గత చిరునామా వాడాలా?","ನಿಮ್ಮ ಹಿಂದಿನ ವಿಳಾಸ ಬಳಸಲೇ?"],"Use this address":["இந்த முகவரியை பயன்படுத்து","ഈ വിലാസം ഉപയോഗിക്കുക","ఈ చిరునామా వాడండి","ಈ ವಿಳಾಸ ಬಳಸಿ"],"Remove saved":["சேமித்ததை நீக்கு","സേവ് ചെയ്തത് നീക്കുക","సేవ్ చేసినది తొలగించు","ಉಳಿಸಿದ್ದನ್ನು ತೆಗೆಯಿರಿ"],"Full name *":["முழு பெயர் *","മുഴുവൻ പേര് *","పూర్తి పేరు *","ಪೂರ್ಣ ಹೆಸರು *"],"Your name *":["உங்கள் பெயர் *","നിങ്ങളുടെ പേര് *","మీ పేరు *","ನಿಮ್ಮ ಹೆಸರು *"],"Your name":["உங்கள் பெயர்","നിങ്ങളുടെ പേര്","మీ పేరు","ನಿಮ್ಮ ಹೆಸರು"],"Name used in the order":["ஆர்டரில் பயன்படுத்திய பெயர்","ഓർഡറിൽ ഉപയോഗിച്ച പേര്","ఆర్డర్‌లో ఉపయోగించిన పేరు","ಆರ್ಡರ್‌ನಲ್ಲಿ ಬಳಸಿದ ಹೆಸರು"],"Contact number *":["தொடர்பு எண் *","ബന്ധപ്പെടാനുള്ള നമ്പർ *","సంప్రదించే నంబర్ *","ಸಂಪರ್ಕ ಸಂಖ್ಯೆ *"],"# digit mobile number (for delivery)":["10 இலக்க மொபைல் எண் (டெலிவரிக்கு)","10 അക്ക മൊബൈൽ നമ്പർ (ഡെലിവറിക്ക്)","10 అంకెల మొబైల్ నంబర్ (డెలివరీ కోసం)","10 ಅಂಕಿಯ ಮೊಬೈಲ್ ಸಂಖ್ಯೆ (ಡೆಲಿವರಿಗಾಗಿ)"],"WhatsApp number is same as contact number":["வாட்ஸ்அப் எண்ணும் தொடர்பு எண்ணும் ஒன்றே","വാട്സ്ആപ്പ് നമ്പർ ബന്ധപ്പെടാനുള്ള നമ്പർ തന്നെ","వాట్సాప్ నంబర్ సంప్రదించే నంబర్ ఒకటే","ವಾಟ್ಸಾಪ್ ಸಂಖ್ಯೆ ಸಂಪರ್ಕ ಸಂಖ್ಯೆಯೇ ಆಗಿದೆ"],"WhatsApp number *":["வாட்ஸ்அப் எண் *","വാട്സ്ആപ്പ് നമ്പർ *","వాట్సాప్ నంబర్ *","ವಾಟ್ಸಾಪ್ ಸಂಖ್ಯೆ *"],"# digit WhatsApp number":["10 இலக்க வாட்ஸ்அப் எண்","10 അക്ക വാട്സ്ആപ്പ് നമ്പർ","10 అంకెల వాట్సాప్ నంబర్","10 ಅಂಕಿಯ ವಾಟ್ಸಾಪ್ ಸಂಖ್ಯೆ"],"# digit mobile":["10 இலக்க மொபைல்","10 അക്ക മൊബൈൽ","10 అంకెల మొబైల్","10 ಅಂಕಿಯ ಮೊಬೈಲ್"],"Mobile number":["மொபைல் எண்","മൊബൈൽ നമ്പർ","మొబైల్ నంబర్","ಮೊಬೈಲ್ ಸಂಖ್ಯೆ"],"Door no / House name *":["கதவு எண் / வீட்டின் பெயர் *","ഡോർ നമ്പർ / വീട്ടുപേര് *","డోర్ నం / ఇంటి పేరు *","ಡೋರ್ ನಂ / ಮನೆ ಹೆಸರು *"],"Street *":["தெரு *","തെരുവ് *","వీధి *","ರಸ್ತೆ *"],"Landmark":["அடையாளம் (லேண்ட்மார்க்)","ലാൻഡ്മാർക്ക്","ల్యాండ్‌మార్క్","ಲ್ಯಾಂಡ್‌ಮಾರ್ಕ್"],"Optional":["விருப்பம்","ഓപ്ഷണൽ","ఐచ్ఛికం","ಐಚ್ಛಿಕ"],"Pincode *":["பின்கோடு *","പിൻകോഡ് *","పిన్‌కోడ్ *","ಪಿನ್‌ಕೋಡ್ *"],"# digits":["6 இலக்கங்கள்","6 അക്കങ്ങൾ","6 అంకెలు","6 ಅಂಕಿಗಳು"],"Village / Area *":["கிராமம் / பகுதி *","ഗ്രാമം / പ്രദേശം *","గ్రామం / ప్రాంతం *","ಗ್ರಾಮ / ಪ್ರದೇಶ *"],"City / District *":["நகரம் / மாவட்டம் *","നഗരം / ജില്ല *","నగరం / జిల్లా *","ನಗರ / ಜಿಲ್ಲೆ *"],"City / District":["நகரம் / மாவட்டம்","നഗരം / ജില്ല","నగరం / జిల్లా","ನಗರ / ಜಿಲ್ಲೆ"],"Save this address for next time (on this phone)":["அடுத்த முறைக்காக இந்த முகவரியை சேமிக்கவும் (இந்த போனில்)","അടുത്ത തവണയ്ക്കായി ഈ വിലാസം സേവ് ചെയ്യുക (ഈ ഫോണിൽ)","తదుపరిసారికి ఈ చిరునామా సేవ్ చేయండి (ఈ ఫోన్‌లో)","ಮುಂದಿನ ಬಾರಿಗೆ ಈ ವಿಳಾಸ ಉಳಿಸಿ (ಈ ಫೋನ್‌ನಲ್ಲಿ)"],"Order note":["ஆர்டர் குறிப்பு","ഓർഡർ കുറിപ്പ്","ఆర్డర్ నోట్","ಆರ್ಡರ್ ಟಿಪ್ಪಣಿ"],"Anything we should know":["நாங்கள் தெரிந்துகொள்ள வேண்டியது ஏதேனும்","ഞങ്ങൾ അറിയേണ്ടതെന്തെങ്കിലും","మేము తెలుసుకోవాల్సినది ఏదైనా","ನಾವು ತಿಳಿದುಕೊಳ್ಳಬೇಕಾದದ್ದು ಏನಾದರೂ"],"By giving your WhatsApp number you agree to receive order updates and reminders on WhatsApp.":["உங்கள் வாட்ஸ்அப் எண்ணை கொடுப்பதன் மூலம், ஆர்டர் தகவல்கள் மற்றும் நினைவூட்டல்களை வாட்ஸ்அப்பில் பெற ஒப்புக்கொள்கிறீர்கள்.","വാട്സ്ആപ്പ് നമ്പർ നൽകുന്നതിലൂടെ ഓർഡർ അപ്‌ഡേറ്റുകളും ഓർമ്മപ്പെടുത്തലുകളും വാട്സ്ആപ്പിൽ ലഭിക്കാൻ നിങ്ങൾ സമ്മതിക്കുന്നു.","వాట్సాప్ నంబర్ ఇవ్వడం ద్వారా ఆర్డర్ అప్‌డేట్లు, రిమైండర్లు వాట్సాప్‌లో పొందడానికి మీరు అంగీకరిస్తున్నారు.","ವಾಟ್ಸಾಪ್ ಸಂಖ್ಯೆ ನೀಡುವ ಮೂಲಕ ಆರ್ಡರ್ ಅಪ್‌ಡೇಟ್ ಮತ್ತು ರಿಮೈಂಡರ್‌ಗಳನ್ನು ವಾಟ್ಸಾಪ್‌ನಲ್ಲಿ ಪಡೆಯಲು ನೀವು ಒಪ್ಪುತ್ತೀರಿ."],"I agree. This is a Cash on Delivery order. I will approve the edited photos before framing.":["நான் ஒப்புக்கொள்கிறேன். இது கேஷ் ஆன் டெலிவரி ஆர்டர். ஃப்ரேம் செய்யும் முன் எடிட் செய்த போட்டோக்களை நான் அங்கீகரிப்பேன்.","ഞാൻ സമ്മതിക്കുന്നു. ഇത് ക്യാഷ് ഓൺ ഡെലിവറി ഓർഡറാണ്. ഫ്രെയിം ചെയ്യുന്നതിന് മുമ്പ് എഡിറ്റ് ചെയ്ത ഫോട്ടോകൾ ഞാൻ അംഗീകരിക്കും.","నేను అంగీకరిస్తున్నాను. ఇది క్యాష్ ఆన్ డెలివరీ ఆర్డర్. ఫ్రేమ్ చేసే ముందు ఎడిట్ చేసిన ఫోటోలను నేను ఆమోదిస్తాను.","ನಾನು ಒಪ್ಪುತ್ತೇನೆ. ಇದು ಕ್ಯಾಷ್ ಆನ್ ಡೆಲಿವರಿ ಆರ್ಡರ್. ಫ್ರೇಮ್ ಮಾಡುವ ಮೊದಲು ಎಡಿಟ್ ಮಾಡಿದ ಫೋಟೋಗಳನ್ನು ನಾನು ಅನುಮೋದಿಸುತ್ತೇನೆ."],"Village / Area and City / District filled from pincode. You can edit them.":["கிராமம் / பகுதி மற்றும் நகரம் / மாவட்டம் பின்கோடிலிருந்து நிரப்பப்பட்டது. நீங்கள் திருத்தலாம்.","ഗ്രാമം / പ്രദേശം, നഗരം / ജില്ല എന്നിവ പിൻകോഡിൽ നിന്ന് പൂരിപ്പിച്ചു. നിങ്ങൾക്ക് തിരുത്താം.","గ్రామం / ప్రాంతం, నగరం / జిల్లా పిన్‌కోడ్ నుండి నింపబడ్డాయి. మీరు మార్చవచ్చు.","ಗ್ರಾಮ / ಪ್ರದೇಶ, ನಗರ / ಜಿಲ್ಲೆ ಪಿನ್‌ಕೋಡ್‌ನಿಂದ ತುಂಬಲಾಗಿದೆ. ನೀವು ಬದಲಾಯಿಸಬಹುದು."],"Estimated delivery to your area: # to # days after design approval.":["உங்கள் பகுதிக்கு மதிப்பிடப்பட்ட டெலிவரி: டிசைன் அங்கீகாரத்திற்கு பிறகு # முதல் # நாட்கள்.","നിങ്ങളുടെ പ്രദേശത്തേക്കുള്ള ഏകദേശ ഡെലിവറി: ഡിസൈൻ അംഗീകരിച്ച ശേഷം # മുതൽ # ദിവസം.","మీ ప్రాంతానికి అంచనా డెలివరీ: డిజైన్ ఆమోదం తర్వాత # నుండి # రోజులు.","ನಿಮ್ಮ ಪ್ರದೇಶಕ್ಕೆ ಅಂದಾಜು ಡೆಲಿವರಿ: ಡಿಸೈನ್ ಅನುಮೋದನೆಯ ನಂತರ # ರಿಂದ # ದಿನಗಳು."],"Please enter your correct full address. Only then your order will be delivered correctly.":["=","ದಯವಿಟ್ಟು ಸರಿಯಾದ ಪೂರ್ಣ ವಿಳಾಸ ನೀಡಿ. ಆಗ ಮಾತ್ರ ನಿಮ್ಮ ಆರ್ಡರ್ ಸರಿಯಾಗಿ ತಲುಪುತ್ತದೆ.","దయచేసి సరైన పూర్తి చిరునామా ఇవ్వండి. అప్పుడే మీ ఆర్డర్ సరిగ్గా డెలివరీ అవుతుంది.","ದಯವಿಟ್ಟು ಸರಿಯಾದ ಪೂರ್ಣ ವಿಳಾಸ ನೀಡಿ. ಆಗ ಮಾತ್ರ ನಿಮ್ಮ ಆರ್ಡರ್ ಸರಿಯಾಗಿ ತಲುಪುತ್ತದೆ."],"Order Summary":["ஆர்டர் சுருக்கம்","ഓർഡർ സംഗ്രഹം","ఆర్డర్ సారాంశం","ಆರ್ಡರ್ ಸಾರಾಂಶ"],"Rs # - FREE":["Rs # - இலவசம்","Rs # - സൗജന്യം","Rs # - ఉచితం","Rs # - ಉಚಿತ"],"Free shipping offer available.":["இலவச ஷிப்பிங் சலுகை கிடைக்கிறது.","സൗജന്യ ഷിപ്പിംഗ് ഓഫർ ലഭ്യമാണ്.","ఉచిత షిప్పింగ్ ఆఫర్ అందుబాటులో ఉంది.","ಉಚಿತ ಶಿಪ್ಪಿಂಗ್ ಆಫರ್ ಲಭ್ಯವಿದೆ."],"Place Order (Cash on Delivery)":["ஆர்டர் செய்யுங்கள் (கேஷ் ஆன் டெலிவரி)","ഓർഡർ ചെയ്യുക (ക്യാഷ് ഓൺ ഡെലിവറി)","ఆర్డర్ చేయండి (క్యాష్ ఆన్ డెలివరీ)","ಆರ್ಡರ್ ಮಾಡಿ (ಕ್ಯಾಷ್ ಆನ್ ಡೆಲಿವರಿ)"],"Placing order...":["ஆர்டர் செய்யப்படுகிறது...","ഓർഡർ ചെയ്യുന്നു...","ఆర్డర్ చేస్తున్నాం...","ಆರ್ಡರ್ ಮಾಡಲಾಗುತ್ತಿದೆ..."],"Please tick the confirmation box (I agree) to place your order.":["ஆர்டர் செய்ய உறுதிப்படுத்தும் பெட்டியை (நான் ஒப்புக்கொள்கிறேன்) டிக் செய்யவும்.","ഓർഡർ ചെയ്യാൻ സ്ഥിരീകരണ ബോക്സ് (ഞാൻ സമ്മതിക്കുന്നു) ടിക്ക് ചെയ്യുക.","ఆర్డర్ చేయడానికి నిర్ధారణ బాక్స్‌ను (నేను అంగీకరిస్తున్నాను) టిక్ చేయండి.","ಆರ್ಡರ್ ಮಾಡಲು ದೃಢೀಕರಣ ಬಾಕ್ಸ್ (ನಾನು ಒಪ್ಪುತ್ತೇನೆ) ಟಿಕ್ ಮಾಡಿ."],"Please customize your design first. Tap Customize Now.":["முதலில் உங்கள் டிசைனை கஸ்டமைஸ் செய்யுங்கள். இப்போது கஸ்டமைஸ் செய் என்பதை தொடவும்.","ആദ്യം നിങ്ങളുടെ ഡിസൈൻ കസ്റ്റമൈസ് ചെയ്യുക. ഇപ്പോൾ കസ്റ്റമൈസ് ചെയ്യൂ എന്നതിൽ ടാപ്പ് ചെയ്യുക.","ముందుగా మీ డిజైన్‌ను కస్టమైజ్ చేయండి. ఇప్పుడే కస్టమైజ్ చేయండి నొక్కండి.","ಮೊದಲು ನಿಮ್ಮ ಡಿಸೈನ್ ಕಸ್ಟಮೈಸ್ ಮಾಡಿ. ಈಗ ಕಸ್ಟಮೈಸ್ ಮಾಡಿ ಟ್ಯಾಪ್ ಮಾಡಿ."],"This size is sold out. Please choose another size.":["இந்த அளவு விற்றுத் தீர்ந்தது. வேறு அளவை தேர்வு செய்யுங்கள்.","ഈ വലുപ്പം വിറ്റുതീർന്നു. മറ്റൊരു വലുപ്പം തിരഞ്ഞെടുക്കുക.","ఈ సైజు అయిపోయింది. దయచేసి మరో సైజు ఎంచుకోండి.","ಈ ಗಾತ್ರ ಮುಗಿದಿದೆ. ದಯವಿಟ್ಟು ಬೇರೆ ಗಾತ್ರ ಆರಿಸಿ."],"Name":["பெயர்","പേര്","పేరు","ಹೆಸರು"],"Contact number (# digits)":["தொடர்பு எண் (10 இலக்கம்)","ബന്ധപ്പെടാനുള്ള നമ്പർ (10 അക്കം)","సంప్రదించే నంబర్ (10 అంకెలు)","ಸಂಪರ್ಕ ಸಂಖ್ಯೆ (10 ಅಂಕಿ)"],"WhatsApp number (# digits)":["வாட்ஸ்அப் எண் (10 இலக்கம்)","വാട്സ്ആപ്പ് നമ്പർ (10 അക്കം)","వాట్సాప్ నంబర్ (10 అంకెలు)","ವಾಟ್ಸಾಪ್ ಸಂಖ್ಯೆ (10 ಅಂಕಿ)"],"Door no / House name":["கதவு எண் / வீட்டின் பெயர்","ഡോർ നമ്പർ / വീട്ടുപേര്","డోర్ నం / ఇంటి పేరు","ಡೋರ್ ನಂ / ಮನೆ ಹೆಸರು"],"Street":["தெரு","തെരുവ്","వీధి","ರಸ್ತೆ"],"Pincode (# digits)":["பின்கோடு (6 இலக்கம்)","പിൻകോഡ് (6 അക്കം)","పిన్‌కోడ్ (6 అంకెలు)","ಪಿನ್‌ಕೋಡ್ (6 ಅಂಕಿ)"],"Village / Area":["கிராமம் / பகுதி","ഗ്രാമം / പ്രദേശം","గ్రామం / ప్రాంతం","ಗ್ರಾಮ / ಪ್ರದೇಶ"],"Order placed. Thank you!":["ஆர்டர் செய்யப்பட்டது. நன்றி!","ഓർഡർ ചെയ്തു. നന്ദി!","ఆర్డర్ చేయబడింది. ధన్యవాదాలు!","ಆರ್ಡರ್ ಆಗಿದೆ. ಧನ್ಯವಾದಗಳು!"],"(Cash on Delivery)":["(கேஷ் ஆன் டெலிவரி)","(ക്യാഷ് ഓൺ ഡെലിവറി)","(క్యాష్ ఆన్ డెలివరీ)","(ಕ್ಯಾಷ್ ಆನ್ ಡೆಲಿವರಿ)"],"We have sent a confirmation to your WhatsApp. Our team will check your photos and update you there.":["உங்கள் வாட்ஸ்அப்பிற்கு உறுதிப்படுத்தல் அனுப்பியுள்ளோம். எங்கள் குழு உங்கள் போட்டோக்களை சரிபார்த்து அங்கே தகவல் தரும்.","നിങ്ങളുടെ വാട്സ്ആപ്പിലേക്ക് സ്ഥിരീകരണം അയച്ചിട്ടുണ്ട്. ഞങ്ങളുടെ ടീം ഫോട്ടോകൾ പരിശോധിച്ച് അവിടെ അറിയിക്കും.","మీ వాట్సాప్‌కు నిర్ధారణ పంపాము. మా బృందం మీ ఫోటోలను పరిశీలించి అక్కడే తెలియజేస్తుంది.","ನಿಮ್ಮ ವಾಟ್ಸಾಪ್‌ಗೆ ದೃಢೀಕರಣ ಕಳುಹಿಸಿದ್ದೇವೆ. ನಮ್ಮ ತಂಡ ನಿಮ್ಮ ಫೋಟೋಗಳನ್ನು ಪರಿಶೀಲಿಸಿ ಅಲ್ಲೇ ತಿಳಿಸುತ್ತದೆ."],"Message us on WhatsApp":["வாட்ஸ்அப்பில் எங்களுக்கு செய்தி அனுப்புங்கள்","വാട്സ്ആപ്പിൽ ഞങ്ങൾക്ക് സന്ദേശം അയക്കൂ","వాట్సాప్‌లో మాకు మెసేజ్ చేయండి","ವಾಟ್ಸಾಪ್‌ನಲ್ಲಿ ನಮಗೆ ಸಂದೇಶ ಕಳುಹಿಸಿ"],"Track your order":["உங்கள் ஆர்டரை டிராக் செய்யுங்கள்","നിങ്ങളുടെ ഓർഡർ ട്രാക്ക് ചെയ്യുക","మీ ఆర్డర్‌ను ట్రాక్ చేయండి","ನಿಮ್ಮ ಆರ್ಡರ್ ಟ್ರ್ಯಾಕ್ ಮಾಡಿ"],"Enter your name and the mobile number you used for the order.":["ஆர்டருக்கு பயன்படுத்திய பெயர் மற்றும் மொபைல் எண்ணை உள்ளிடவும்.","ഓർഡറിന് ഉപയോഗിച്ച പേരും മൊബൈൽ നമ്പറും നൽകുക.","ఆర్డర్‌కు ఉపయోగించిన పేరు, మొబైల్ నంబర్ నమోదు చేయండి.","ಆರ್ಡರ್‌ಗೆ ಬಳಸಿದ ಹೆಸರು ಮತ್ತು ಮೊಬೈಲ್ ಸಂಖ್ಯೆ ನಮೂದಿಸಿ."],"Track":["டிராக் செய்","ട്രാക്ക് ചെയ്യുക","ట్రాక్ చేయండి","ಟ್ರ್ಯಾಕ್ ಮಾಡಿ"],"Checking...":["சரிபார்க்கிறது...","പരിശോധിക്കുന്നു...","చూస్తున్నాం...","ಪರಿಶೀಲಿಸಲಾಗುತ್ತಿದೆ..."],"Order received":["ஆர்டர் பெறப்பட்டது","ഓർഡർ ലഭിച്ചു","ఆర్డర్ అందింది","ಆರ್ಡರ್ ಸ್ವೀಕರಿಸಲಾಗಿದೆ"],"Confirmed":["உறுதி செய்யப்பட்டது","സ്ഥിരീകരിച്ചു","నిర్ధారించబడింది","ದೃಢೀಕರಿಸಲಾಗಿದೆ"],"Packed / Dispatched":["பேக் / அனுப்பப்பட்டது","പാക്ക് / അയച്ചു","ప్యాక్ / పంపబడింది","ಪ್ಯಾಕ್ / ಕಳುಹಿಸಲಾಗಿದೆ"],"Delivered":["டெலிவரி ஆனது","ഡെലിവർ ചെയ്തു","డెలివరీ అయింది","ಡೆಲಿವರಿ ಆಗಿದೆ"],"This order was cancelled.":["இந்த ஆர்டர் ரத்து செய்யப்பட்டது.","ഈ ഓർഡർ റദ്ദാക്കി.","ఈ ఆర్డర్ రద్దు చేయబడింది.","ಈ ಆರ್ಡರ್ ರದ್ದಾಗಿದೆ."],"Contact us":["தொடர்பு கொள்ளுங்கள்","ഞങ്ങളെ ബന്ധപ്പെടുക","మమ్మల్ని సంప్రదించండి","ನಮ್ಮನ್ನು ಸಂಪರ್ಕಿಸಿ"],"We reply fastest on WhatsApp":["வாட்ஸ்அப்பில் மிக விரைவாக பதில் தருவோம்","വാട്സ്ആപ്പിൽ ഞങ്ങൾ ഏറ്റവും വേഗത്തിൽ മറുപടി നൽകും","వాట్సాప్‌లో మేము అత్యంత వేగంగా స్పందిస్తాం","ವಾಟ್ಸಾಪ್‌ನಲ್ಲಿ ನಾವು ಅತಿ ವೇಗವಾಗಿ ಉತ್ತರಿಸುತ್ತೇವೆ"],"WhatsApp:":["வாட்ஸ்அப்:","വാട്സ്ആപ്പ്:","వాట్సాప్:","ವಾಟ್ಸಾಪ್:"],"Location:":["இடம்:","സ്ഥലം:","ప్రదేశం:","ಸ್ಥಳ:"],"Chat on WhatsApp":["வாட்ஸ்அப்பில் சாட் செய்யுங்கள்","വാട്സ്ആപ്പിൽ ചാറ്റ് ചെയ്യുക","వాట్సాప్‌లో చాట్ చేయండి","ವಾಟ್ಸಾಪ್‌ನಲ್ಲಿ ಚಾಟ್ ಮಾಡಿ"],"We deliver across India.":["=","ഞങ്ങളുടെ ഓഫീസ് തമിഴ്നാട്ടിലെ തേനിയിലാണ്. ഇന്ത്യയിലുടനീളം ഡെലിവറി ചെയ്യുന്നു.","మా ఆఫీస్ తమిళనాడులోని తేనిలో ఉంది. భారతదేశమంతా డెలివరీ చేస్తాం.","ನಮ್ಮ ಕಚೇರಿ ತಮಿಳುನಾಡಿನ ತೇನಿಯಲ್ಲಿದೆ. ಭಾರತದಾದ್ಯಂತ ಡೆಲಿವರಿ ಮಾಡುತ್ತೇವೆ."],"Custom photo frames and gifts made from your own photos, designed and packed with care in Tamil Nadu.":["உங்கள் சொந்த போட்டோக்களிலிருந்து தனிப்பயன் போட்டோ ஃப்ரேம்கள் மற்றும் பரிசுகள், தமிழ்நாட்டில் அக்கறையுடன் வடிவமைத்து பேக் செய்யப்படுகின்றன.","നിങ്ങളുടെ സ്വന്തം ഫോട്ടോകളിൽ നിന്നുള്ള കസ്റ്റം ഫോട്ടോ ഫ്രെയിമുകളും ഗിഫ്റ്റുകളും, തമിഴ്നാട്ടിൽ ശ്രദ്ധയോടെ ഡിസൈൻ ചെയ്ത് പാക്ക് ചെയ്യുന്നു.","మీ సొంత ఫోటోలతో కస్టమ్ ఫోటో ఫ్రేములు, గిఫ్ట్‌లు, తమిళనాడులో శ్రద్ధగా డిజైన్ చేసి ప్యాక్ చేయబడతాయి.","ನಿಮ್ಮ ಸ್ವಂತ ಫೋಟೋಗಳಿಂದ ಕಸ್ಟಮ್ ಫೋಟೋ ಫ್ರೇಮ್ ಮತ್ತು ಗಿಫ್ಟ್‌ಗಳು, ತಮಿಳುನಾಡಿನಲ್ಲಿ ಕಾಳಜಿಯಿಂದ ವಿನ್ಯಾಸ ಮಾಡಿ ಪ್ಯಾಕ್ ಮಾಡಲಾಗುತ್ತದೆ."],"We accept Cash on Delivery only.":["நாங்கள் கேஷ் ஆன் டெலிவரி மட்டுமே ஏற்கிறோம்.","ഞങ്ങൾ ക്യാഷ് ഓൺ ഡെലിവറി മാത്രമേ സ്വീകരിക്കൂ.","మేము క్యాష్ ఆన్ డెలివరీ మాత్రమే అంగీకరిస్తాం.","ನಾವು ಕ್ಯಾಷ್ ಆನ್ ಡೆಲಿವರಿ ಮಾತ್ರ ಸ್ವೀಕರಿಸುತ್ತೇವೆ."],"No advance payment, no card or UPI needed on this website.":["முன்பணம் இல்லை, இந்த இணையதளத்தில் கார்டு அல்லது UPI தேவையில்லை.","മുൻകൂർ പേയ്മെന്റ് വേണ്ട, ഈ വെബ്സൈറ്റിൽ കാർഡോ UPI യോ വേണ്ട.","అడ్వాన్స్ చెల్లింపు లేదు, ఈ వెబ్‌సైట్‌లో కార్డ్ లేదా UPI అవసరం లేదు.","ಮುಂಗಡ ಪಾವತಿ ಇಲ್ಲ, ಈ ವೆಬ್‌ಸೈಟ್‌ನಲ್ಲಿ ಕಾರ್ಡ್ ಅಥವಾ UPI ಬೇಡ."],"Shop":["கடை","ഷോപ്പ്","షాప్","ಶಾಪ್"],"Company":["நிறுவனம்","കമ്പനി","కంపెనీ","ಕಂಪನಿ"],"About Us":["எங்களை பற்றி","ഞങ്ങളെ കുറിച്ച്","మా గురించి","ನಮ್ಮ ಬಗ್ಗೆ"],"Privacy Policy":["தனியுரிமை கொள்கை","സ്വകാര്യതാ നയം","గోప్యతా విధానం","ಗೌಪ್ಯತಾ ನೀತಿ"],"Share your review":["உங்கள் மதிப்புரையை பகிருங்கள்","നിങ്ങളുടെ റിവ്യൂ പങ്കിടൂ","మీ రివ్యూ పంచుకోండి","ನಿಮ್ಮ ವಿಮರ್ಶೆ ಹಂಚಿಕೊಳ್ಳಿ"],"Rating *":["மதிப்பீடு *","റേറ്റിംഗ് *","రేటింగ్ *","ರೇಟಿಂಗ್ *"],"Your review *":["உங்கள் மதிப்புரை *","നിങ്ങളുടെ റിവ്യൂ *","మీ రివ్యూ *","ನಿಮ್ಮ ವಿಮರ್ಶೆ *"],"Submit review":["மதிப்புரையை சமர்ப்பிக்கவும்","റിവ്യൂ സമർപ്പിക്കുക","రివ్యూ సమర్పించండి","ವಿಮರ್ಶೆ ಸಲ್ಲಿಸಿ"],"Your review will appear after we approve it. Thank you!":["நாங்கள் அங்கீகரித்த பிறகு உங்கள் மதிப்புரை தோன்றும். நன்றி!","ഞങ്ങൾ അംഗീകരിച്ച ശേഷം നിങ്ങളുടെ റിവ്യൂ കാണിക്കും. നന്ദി!","మేము ఆమోదించిన తర్వాత మీ రివ్యూ కనిపిస్తుంది. ధన్యవాదాలు!","ನಾವು ಅನುಮೋದಿಸಿದ ನಂತರ ನಿಮ್ಮ ವಿಮರ್ಶೆ ಕಾಣಿಸುತ್ತದೆ. ಧನ್ಯವಾದಗಳು!"],"See all reviews / Write a review":["அனைத்து மதிப்புரைகள் / மதிப்புரை எழுத","എല്ലാ റിവ്യൂകളും കാണുക / റിവ്യൂ എഴുതുക","అన్ని రివ్యూలు చూడండి / రివ్యూ రాయండి","ಎಲ್ಲಾ ವಿಮರ್ಶೆ ನೋಡಿ / ವಿಮರ್ಶೆ ಬರೆಯಿರಿ"],"Be the first to review":["முதலில் மதிப்புரை எழுதுங்கள்","ആദ്യത്തെ റിവ്യൂ എഴുതൂ","మొదటి రివ్యూ మీరే రాయండి","ಮೊದಲ ವಿಮರ್ಶೆ ನೀವೇ ಬರೆಯಿರಿ"],"No reviews yet.":["இன்னும் மதிப்புரைகள் இல்லை.","ഇതുവരെ റിവ്യൂകളില്ല.","ఇంకా రివ్యూలు లేవు.","ಇನ್ನೂ ವಿಮರ್ಶೆಗಳಿಲ್ಲ."],"Photo of your frame (optional)":["உங்கள் ஃப்ரேமின் போட்டோ (விருப்பம்)","നിങ്ങളുടെ ഫ്രെയിമിന്റെ ഫോട്ടോ (ഓപ്ഷണൽ)","మీ ఫ్రేమ్ ఫోటో (ఐచ్ఛికం)","ನಿಮ್ಮ ಫ್ರೇಮ್‌ನ ಫೋಟೋ (ಐಚ್ಛಿಕ)"],"How was your frame?":["உங்கள் ஃப்ரேம் எப்படி இருந்தது?","നിങ്ങളുടെ ഫ്രെയിം എങ്ങനെയുണ്ടായിരുന്നു?","మీ ఫ్రేమ్ ఎలా ఉంది?","ನಿಮ್ಮ ಫ್ರೇಮ್ ಹೇಗಿತ್ತು?"],"# / # from # review(s)":["# / # (# மதிப்புரைகளில் இருந்து)","# / # (# റിവ്യൂകളിൽ നിന്ന്)","# / # (# రివ్యూల నుండి)","# / # (# ವಿಮರ್ಶೆಗಳಿಂದ)"],"Important / முக்கிய தகவல்":["=","പ്രധാന വിവരം","ముఖ్య సమాచారం","ಮುಖ್ಯ ಮಾಹಿತಿ"],"We accept Cash on Delivery orders only.":["=","ഞങ്ങൾ ക്യാഷ് ഓൺ ഡെലിവറി ഓർഡറുകൾ മാത്രമേ സ്വീകരിക്കൂ.","మేము క్యాష్ ఆన్ డెలివరీ ఆర్డర్లు మాత్రమే అంగీకరిస్తాం.","ನಾವು ಕ್ಯಾಷ್ ಆನ್ ಡೆಲಿವರಿ ಆರ್ಡರ್‌ಗಳನ್ನು ಮಾತ್ರ ಸ್ವೀಕರಿಸುತ್ತೇವೆ."],"We will edit your photos and send them to your WhatsApp. We will frame only after you approve.":["=","ഞങ്ങൾ നിങ്ങളുടെ ഫോട്ടോകൾ എഡിറ്റ് ചെയ്ത് വാട്സ്ആപ്പിൽ അയക്കും. നിങ്ങൾ അംഗീകരിച്ച ശേഷം മാത്രം ഫ്രെയിം ചെയ്യും.","మేము మీ ఫోటోలను ఎడిట్ చేసి వాట్సాప్‌లో పంపిస్తాం. మీరు ఆమోదించిన తర్వాతే ఫ్రేమ్ చేస్తాం.","ನಾವು ನಿಮ್ಮ ಫೋಟೋಗಳನ್ನು ಎಡಿಟ್ ಮಾಡಿ ವಾಟ್ಸಾಪ್‌ನಲ್ಲಿ ಕಳುಹಿಸುತ್ತೇವೆ. ನೀವು ಅನುಮೋದಿಸಿದ ನಂತರವೇ ಫ್ರೇಮ್ ಮಾಡುತ್ತೇವೆ."],"Before sending the parcel, we will send you the frame photo, bill and tracking details on WhatsApp.":["=","പാഴ്സൽ അയക്കുന്നതിന് മുമ്പ് ഫ്രെയിം ഫോട്ടോ, ബിൽ, ട്രാക്കിംഗ് വിവരങ്ങൾ വാട്സ്ആപ്പിൽ അയക്കും.","పార్శిల్ పంపే ముందు ఫ్రేమ్ ఫోటో, బిల్, ట్రాకింగ్ వివరాలు వాట్సాప్‌లో పంపిస్తాం.","ಪಾರ್ಸೆಲ್ ಕಳುಹಿಸುವ ಮೊದಲು ಫ್ರೇಮ್ ಫೋಟೋ, ಬಿಲ್ ಮತ್ತು ಟ್ರ್ಯಾಕಿಂಗ್ ವಿವರಗಳನ್ನು ವಾಟ್ಸಾಪ್‌ನಲ್ಲಿ ಕಳುಹಿಸುತ್ತೇವೆ."],"Editing time: # hours (# AM to # PM). Orders after # PM: editing starts next day # AM.":["=","എഡിറ്റിംഗ് സമയം: 2 മണിക്കൂർ (രാവിലെ 9 മുതൽ വൈകിട്ട് 7 വരെ). വൈകിട്ട് 7 ന് ശേഷമുള്ള ഓർഡറുകൾ: എഡിറ്റിംഗ് അടുത്ത ദിവസം രാവിലെ 9 ന് തുടങ്ങും.","ఎడిటింగ్ సమయం: 2 గంటలు (ఉదయం 9 నుండి సాయంత్రం 7 వరకు). సాయంత్రం 7 తర్వాత వచ్చే ఆర్డర్లు: ఎడిటింగ్ మరుసటి రోజు ఉదయం 9 గంటలకు మొదలవుతుంది.","ಎಡಿಟಿಂಗ್ ಸಮಯ: 2 ಗಂಟೆ (ಬೆಳಿಗ್ಗೆ 9 ರಿಂದ ಸಂಜೆ 7 ರವರೆಗೆ). ಸಂಜೆ 7 ರ ನಂತರದ ಆರ್ಡರ್‌ಗಳು: ಎಡಿಟಿಂಗ್ ಮರುದಿನ ಬೆಳಿಗ್ಗೆ 9 ಕ್ಕೆ ಆರಂಭ."],"If you order now:":["=","ഇപ്പോൾ ഓർഡർ ചെയ്താൽ:","ఇప్పుడు ఆర్డర్ చేస్తే:","ಈಗ ಆರ್ಡರ್ ಮಾಡಿದರೆ:"],"Your edited photos will reach your WhatsApp within # hours of your order.":["=","ഓർഡർ ചെയ്ത് 2 മണിക്കൂറിനുള്ളിൽ എഡിറ്റ് ചെയ്ത ഫോട്ടോകൾ നിങ്ങളുടെ വാട്സ്ആപ്പിൽ എത്തും.","ఆర్డర్ చేసిన 2 గంటల్లో ఎడిట్ చేసిన ఫోటోలు మీ వాట్సాప్‌కు వస్తాయి.","ಆರ್ಡರ್ ಮಾಡಿದ 2 ಗಂಟೆಯೊಳಗೆ ಎಡಿಟ್ ಮಾಡಿದ ಫೋಟೋಗಳು ನಿಮ್ಮ ವಾಟ್ಸಾಪ್‌ಗೆ ಬರುತ್ತವೆ."],"Editing starts today at # AM. You will get your edited photos within # hours after that.":["=","എഡിറ്റിംഗ് ഇന്ന് രാവിലെ 9 ന് തുടങ്ങും. അതിന് ശേഷം 2 മണിക്കൂറിനുള്ളിൽ ഫോട്ടോകൾ ലഭിക്കും.","ఎడిటింగ్ ఈరోజు ఉదయం 9 గంటలకు మొదలవుతుంది. ఆ తర్వాత 2 గంటల్లో ఫోటోలు వస్తాయి.","ಎಡಿಟಿಂಗ್ ಇಂದು ಬೆಳಿಗ್ಗೆ 9 ಕ್ಕೆ ಆರಂಭವಾಗುತ್ತದೆ. ನಂತರ 2 ಗಂಟೆಯೊಳಗೆ ಫೋಟೋಗಳು ಸಿಗುತ್ತವೆ."],"Your order came after # PM, so editing starts tomorrow at # AM. You will get your edited photos within # hours after that.":["=","വൈകിട്ട് 7 ന് ശേഷമാണ് ഓർഡർ വന്നത്, അതിനാൽ എഡിറ്റിംഗ് നാളെ രാവിലെ 9 ന് തുടങ്ങും. അതിന് ശേഷം 2 മണിക്കൂറിനുള്ളിൽ ഫോട്ടോകൾ ലഭിക്കും.","సాయంత్రం 7 తర్వాత ఆర్డర్ వచ్చింది, కాబట్టి ఎడిటింగ్ రేపు ఉదయం 9 గంటలకు మొదలవుతుంది. ఆ తర్వాత 2 గంటల్లో ఫోటోలు వస్తాయి.","ಸಂಜೆ 7 ರ ನಂತರ ಆರ್ಡರ್ ಬಂದಿದ್ದರಿಂದ ಎಡಿಟಿಂಗ್ ನಾಳೆ ಬೆಳಿಗ್ಗೆ 9 ಕ್ಕೆ ಆರಂಭವಾಗುತ್ತದೆ. ನಂತರ 2 ಗಂಟೆಯೊಳಗೆ ಫೋಟೋಗಳು ಸಿಗುತ್ತವೆ."],"Cash on Delivery only.":["கேஷ் ஆன் டெலிவரி மட்டுமே.","ക്യാഷ് ഓൺ ഡെലിവറി മാത്രം.","క్యాష్ ఆన్ డెలివరీ మాత్రమే.","ಕ್ಯಾಷ್ ಆನ್ ಡೆಲಿವರಿ ಮಾತ್ರ."],"City *":["நகரம் *","നഗരം *","నగరం *","ನಗರ *"],"+ Add":["+ சேர்","+ ചേർക്കുക","+ జోడించు","+ ಸೇರಿಸಿ"],"Product":["பொருள்","ഉൽപ്പന്നം","ఉత్పత్తి","ಉತ್ಪನ್ನ"],"Frequently Asked Questions":["அடிக்கடி கேட்கப்படும் கேள்விகள்","പതിവായി ചോദിക്കുന്ന ചോദ്യങ്ങൾ","తరచుగా అడిగే ప్రశ్నలు","ಪದೇ ಪದೇ ಕೇಳುವ ಪ್ರಶ್ನೆಗಳು"],"Quick answers":["விரைவான பதில்கள்","പെട്ടെന്നുള്ള ഉത്തരങ്ങൾ","త్వరిత సమాధానాలు","ತ್ವರಿತ ಉತ್ತರಗಳು"],"About Store":["ஸ்டோர் பற்றி","സ്റ്റോറിനെ കുറിച്ച്","స్టోర్ గురించి","ಸ್ಟೋರ್ ಬಗ್ಗೆ"],"Memories, framed with care":["நினைவுகள், அக்கறையுடன் ஃப்ரேம் செய்யப்படுகின்றன","ഓർമ്മകൾ, കരുതലോടെ ഫ്രെയിം ചെയ്തത്","జ్ఞాపకాలు, శ్రద్ధతో ఫ్రేమ్ చేయబడ్డాయి","ನೆನಪುಗಳು, ಕಾಳಜಿಯಿಂದ ಫ್ರೇಮ್ ಮಾಡಲಾಗಿದೆ"],"★ Very poor":["★ மிக மோசம்","★ വളരെ മോശം","★ చాలా చెడ్డది","★ ತುಂಬಾ ಕಳಪೆ"],"★★ Poor":["★★ மோசம்","★★ മോശം","★★ బాగాలేదు","★★ ಕಳಪೆ"],"★★★ Average":["★★★ சராசரி","★★★ ശരാശരി","★★★ సగటు","★★★ ಸರಾಸರಿ"],"★★★★ Good":["★★★★ நன்று","★★★★ നല്ലത്","★★★★ బాగుంది","★★★★ ಒಳ್ಳೆಯದು"],"★★★★★ Excellent":["★★★★★ அருமை","★★★★★ മികച്ചത്","★★★★★ అద్భుతం","★★★★★ ಅತ್ಯುತ್ತಮ"],"No online payment. You pay in cash when the parcel is delivered.":["ஆன்லைன் பணம் இல்லை. பார்சல் டெலிவரி ஆகும்போது பணமாக செலுத்துங்கள்.","ഓൺലൈൻ പേയ്മെന്റ് ഇല്ല. പാഴ്സൽ ഡെലിവർ ചെയ്യുമ്പോൾ പണമായി നൽകുക.","ఆన్‌లైన్ చెల్లింపు లేదు. పార్శిల్ డెలివరీ అయినప్పుడు నగదు చెల్లించండి.","ಆನ್‌ಲೈನ್ ಪಾವತಿ ಇಲ್ಲ. ಪಾರ್ಸೆಲ್ ಡೆಲಿವರಿ ಆದಾಗ ನಗದು ಪಾವತಿಸಿ."],"Upload your photo and see the design preview live. Move and zoom your photo to fit.":["உங்கள் போட்டோவை பதிவேற்றி டிசைன் முன்னோட்டத்தை நேரலையில் பாருங்கள். போட்டோவை நகர்த்தி பெரிதாக்கி பொருத்துங்கள்.","നിങ്ങളുടെ ഫോട്ടോ അപ്‌ലോഡ് ചെയ്ത് ഡിസൈൻ പ്രിവ്യൂ തത്സമയം കാണുക. ഫോട്ടോ നീക്കിയും സൂം ചെയ്തും ശരിയാക്കുക.","మీ ఫోటోను అప్‌లోడ్ చేసి డిజైన్ ప్రివ్యూను లైవ్‌గా చూడండి. ఫోటోను కదిపి, జూమ్ చేసి సరిచేయండి.","ನಿಮ್ಮ ಫೋಟೋ ಅಪ್‌ಲೋಡ್ ಮಾಡಿ ಡಿಸೈನ್ ಪ್ರಿವ್ಯೂ ಲೈವ್ ಆಗಿ ನೋಡಿ. ಫೋಟೋವನ್ನು ಸರಿಸಿ ಜೂಮ್ ಮಾಡಿ ಹೊಂದಿಸಿ."],"Please select a model / size first.":["முதலில் அளவை தேர்வு செய்யுங்கள்.","ആദ്യം ഒരു വലുപ്പം തിരഞ്ഞെടുക്കുക.","ముందుగా ఒక సైజు ఎంచుకోండి.","ಮೊದಲು ಒಂದು ಗಾತ್ರ ಆಯ್ಕೆಮಾಡಿ."],"Cash on Delivery available":["கேஷ் ஆன் டெலிவரி உண்டு","ക്യാഷ് ഓൺ ഡെലിവറി ലഭ്യമാണ്","క్యాష్ ఆన్ డెలివరీ అందుబాటులో ఉంది","ಕ್ಯಾಷ್ ಆನ್ ಡೆಲಿವರಿ ಲಭ್ಯವಿದೆ"],"Cash on Delivery available.":["கேஷ் ஆன் டெலிவரி உண்டு.","ക്യാഷ് ഓൺ ഡെലിവറി ലഭ്യമാണ്.","క్యాష్ ఆన్ డెలివరీ అందుబాటులో ఉంది.","ಕ್ಯಾಷ್ ಆನ್ ಡೆಲಿವರಿ ಲಭ್ಯವಿದೆ."],"Pay in cash when your parcel reaches you.":["பார்சல் கைக்கு வந்ததும் பணமாக செலுத்துங்கள்.","പാഴ്സൽ കൈയിൽ കിട്ടുമ്പോൾ പണമായി നൽകുക.","పార్శిల్ చేతికి వచ్చాక నగదు చెల్లించండి.","ಪಾರ್ಸೆಲ್ ಕೈ ಸೇರಿದಾಗ ನಗದು ಪಾವತಿಸಿ."],"Send us your photos, we design, print, frame and deliver to your door. Pay only when you receive. Cash on Delivery available.":["உங்கள் போட்டோக்களை அனுப்புங்கள்; நாங்கள் டிசைன் செய்து, பிரிண்ட் செய்து, ஃப்ரேம் போட்டு உங்கள் வீட்டுக்கே டெலிவரி செய்வோம். கைக்கு வந்த பிறகு மட்டும் பணம் செலுத்துங்கள். கேஷ் ஆன் டெலிவரி உண்டு.","നിങ്ങളുടെ ഫോട്ടോകൾ അയക്കൂ; ഞങ്ങൾ ഡിസൈൻ ചെയ്ത് പ്രിന്റ് ചെയ്ത് ഫ്രെയിം ചെയ്ത് നിങ്ങളുടെ വീട്ടുപടിക്കൽ എത്തിക്കും. കിട്ടിയതിന് ശേഷം മാത്രം പണം നൽകിയാൽ മതി. ക്യാഷ് ഓൺ ഡെലിവറി ലഭ്യമാണ്.","మీ ఫోటోలు పంపండి; మేము డిజైన్ చేసి, ప్రింట్ చేసి, ఫ్రేమ్ చేసి మీ ఇంటి వద్దకే డెలివరీ చేస్తాం. అందుకున్నాకే చెల్లించండి. క్యాష్ ఆన్ డెలివరీ అందుబాటులో ఉంది.","ನಿಮ್ಮ ಫೋಟೋಗಳನ್ನು ಕಳುಹಿಸಿ; ನಾವು ಡಿಸೈನ್ ಮಾಡಿ, ಪ್ರಿಂಟ್ ಮಾಡಿ, ಫ್ರೇಮ್ ಮಾಡಿ ನಿಮ್ಮ ಮನೆ ಬಾಗಿಲಿಗೆ ತಲುಪಿಸುತ್ತೇವೆ. ಸಿಕ್ಕ ನಂತರ ಮಾತ್ರ ಪಾವತಿಸಿ. ಕ್ಯಾಷ್ ಆನ್ ಡೆಲಿವರಿ ಲಭ್ಯವಿದೆ."],"Cash on Delivery available on every order":["ஒவ்வொரு ஆர்டருக்கும் கேஷ் ஆன் டெலிவரி உண்டு","എല്ലാ ഓർഡറുകൾക്കും ക്യാഷ് ഓൺ ഡെലിവറി ലഭ്യമാണ്","ప్రతి ఆర్డర్‌కు క్యాష్ ఆన్ డెలివరీ అందుబాటులో ఉంది","ಪ್ರತಿ ಆರ್ಡರ್‌ಗೂ ಕ್ಯಾಷ್ ಆನ್ ಡೆಲಿವರಿ ಲಭ್ಯವಿದೆ"],"You pay in cash when the parcel is delivered.":["பார்சல் டெலிவரி ஆகும்போது பணமாக செலுத்துங்கள்.","പാഴ്സൽ ഡെലിവർ ചെയ്യുമ്പോൾ പണമായി നൽകുക.","పార్శిల్ డెలివరీ అయినప్పుడు నగదు చెల్లించండి.","ಪಾರ್ಸೆಲ್ ಡೆಲಿವರಿ ಆದಾಗ ನಗದು ಪಾವತಿಸಿ."],"Cash on Delivery available. You pay when the parcel reaches you.":["கேஷ் ஆன் டெலிவரி உண்டு. பார்சல் கைக்கு வந்ததும் பணம் செலுத்துங்கள்.","ക്യാഷ് ഓൺ ഡെലിവറി ലഭ്യമാണ്. പാഴ്സൽ കിട്ടുമ്പോൾ പണം നൽകുക.","క్యాష్ ఆన్ డెలివరీ అందుబాటులో ఉంది. పార్శిల్ వచ్చాక చెల్లించండి.","ಕ್ಯಾಷ್ ಆನ್ ಡೆಲಿವರಿ ಲಭ್ಯವಿದೆ. ಪಾರ್ಸೆಲ್ ಬಂದಾಗ ಪಾವತಿಸಿ."],"Cash on Delivery is available for all orders.":["=","എല്ലാ ഓർഡറുകൾക്കും ക്യാഷ് ഓൺ ഡെലിവറി ലഭ്യമാണ്.","అన్ని ఆర్డర్లకు క్యాష్ ఆన్ డెలివరీ అందుబాటులో ఉంది.","ಎಲ್ಲಾ ಆರ್ಡರ್‌ಗಳಿಗೆ ಕ್ಯಾಷ್ ಆನ್ ಡೆಲಿವರಿ ಲಭ್ಯವಿದೆ."],"Pay in cash when the parcel reaches you.":["பார்சல் கைக்கு வந்ததும் பணமாக செலுத்துங்கள்.","പാഴ്സൽ കിട്ടുമ്പോൾ പണമായി നൽകുക.","పార్శిల్ వచ్చాక నగదు చెల్లించండి.","ಪಾರ್ಸೆಲ್ ಬಂದಾಗ ನಗದು ಪಾವತಿಸಿ."],"COD Charges":["COD கட்டணம்","COD ചാർജ്","COD ఛార్జీలు","COD ಶುಲ್ಕ"],"Packed and shipped with care":["கவனமாக பேக் செய்து அனுப்புவோம்","ശ്രദ്ധയോടെ പാക്ക് ചെയ്ത് അയക്കും","శ్రద్ధగా ప్యాక్ చేసి పంపిస్తాం","ಕಾಳಜಿಯಿಂದ ಪ್ಯಾಕ್ ಮಾಡಿ ಕಳುಹಿಸುತ್ತೇವೆ"],"Out for delivery":["டெலிவரிக்கு வெளியே","ഡെലിവറിക്കായി പുറപ്പെട്ടു","డెలివరీకి బయలుదేరింది","ಡೆಲಿವರಿಗೆ ಹೊರಟಿದೆ"],"Delivery attempt was not successful. We will contact you on WhatsApp.":["டெலிவரி முயற்சி வெற்றிபெறவில்லை. வாட்ஸ்அப்பில் உங்களை தொடர்பு கொள்வோம்.","ഡെലിവറി ശ്രമം വിജയിച്ചില്ല. വാട്സ്ആപ്പിൽ ഞങ്ങൾ ബന്ധപ്പെടും.","డెలివరీ ప్రయత్నం విజయవంతం కాలేదు. వాట్సాప్‌లో మిమ్మల్ని సంప్రదిస్తాం.","ಡೆಲಿವರಿ ಪ್ರಯತ್ನ ಯಶಸ್ವಿಯಾಗಲಿಲ್ಲ. ವಾಟ್ಸಾಪ್‌ನಲ್ಲಿ ನಿಮ್ಮನ್ನು ಸಂಪರ್ಕಿಸುತ್ತೇವೆ."],"This parcel is being returned to us.":["இந்த பார்சல் எங்களுக்கு திருப்பி அனுப்பப்படுகிறது.","ഈ പാഴ്സൽ ഞങ്ങൾക്ക് തിരികെ വരുന്നു.","ఈ పార్శిల్ మాకు తిరిగి వస్తోంది.","ಈ ಪಾರ್ಸೆಲ್ ನಮಗೆ ಹಿಂತಿರುಗುತ್ತಿದೆ."],"Please open WhatsApp and tap Confirm on our message. Your photo editing starts only after you confirm.":["வாட்ஸ்அப்பை திறந்து எங்கள் செய்தியில் Confirm தொடவும். நீங்கள் உறுதிப்படுத்திய பிறகு தான் உங்கள் போட்டோ எடிட்டிங் தொடங்கும்.","വാട്സ്ആപ്പ് തുറന്ന് ഞങ്ങളുടെ സന്ദേശത്തിലെ Confirm ടാപ്പ് ചെയ്യുക. നിങ്ങൾ സ്ഥിരീകരിച്ച ശേഷം മാത്രമേ ഫോട്ടോ എഡിറ്റിംഗ് തുടങ്ങൂ.","వాట్సాప్ తెరిచి మా సందేశంలో Confirm నొక్కండి. మీరు నిర్ధారించిన తర్వాతే ఫోటో ఎడిటింగ్ మొదలవుతుంది.","ವಾಟ್ಸಾಪ್ ತೆರೆದು ನಮ್ಮ ಸಂದೇಶದಲ್ಲಿ Confirm ಟ್ಯಾಪ್ ಮಾಡಿ. ನೀವು ದೃಢೀಕರಿಸಿದ ನಂತರವೇ ಫೋಟೋ ಎಡಿಟಿಂಗ್ ಆರಂಭವಾಗುತ್ತದೆ."],"# Combo = # Frames":["# காம்போ = # ஃப்ரேம்கள்","# കോംബോ = # ഫ്രെയിമുകൾ","# కాంబో = # ఫ్రేములు","# ಕಾಂಬೋ = # ಫ್ರೇಮ್‌ಗಳು"],"You may also like":["உங்களுக்கு பிடிக்கக்கூடியவை","നിങ്ങൾക്ക് ഇഷ്ടപ്പെടാവുന്നവ","మీకు నచ్చవచ్చు","ನಿಮಗೆ ಇಷ್ಟವಾಗಬಹುದು"],"Most Loved":["மிகவும் விரும்பப்பட்டது","ഏറ്റവും ഇഷ്ടപ്പെട്ടത്","అందరికీ ఇష్టమైనది","ಹೆಚ್ಚು ಇಷ್ಟವಾದದ್ದು"],"We check every photo before printing.":["அச்சிடும் முன் ஒவ்வொரு புகைப்படத்தையும் நாங்கள் சரிபார்க்கிறோம்.","പ്രിന്റ് ചെയ്യുന്നതിന് മുമ്പ് ഓരോ ഫോട്ടോയും ഞങ്ങൾ പരിശോധിക്കും.","ప్రింట్ చేసే ముందు ప్రతి ఫోటోను మేము తనిఖీ చేస్తాము.","ಮುದ್ರಿಸುವ ಮೊದಲು ಪ್ರತಿ ಫೋಟೋವನ್ನೂ ನಾವು ಪರಿಶೀಲಿಸುತ್ತೇವೆ."],"Add photos straight from your phone gallery or camera.":["உங்கள் போன் கேலரி அல்லது கேமராவிலிருந்து நேரடியாக புகைப்படங்களைச் சேர்க்கலாம்.","ഫോൺ ഗാലറിയിൽ നിന്നോ ക്യാമറയിൽ നിന്നോ നേരിട്ട് ഫോട്ടോ ചേർക്കാം.","మీ ఫోన్ గ్యాలరీ లేదా కెమెరా నుండి నేరుగా ఫోటోలను జోడించవచ్చు.","ನಿಮ್ಮ ಫೋನ್ ಗ್ಯಾಲರಿ ಅಥವಾ ಕ್ಯಾಮೆರಾದಿಂದ ನೇರವಾಗಿ ಫೋಟೋಗಳನ್ನು ಸೇರಿಸಬಹುದು."],"Add your photos from your phone gallery or camera and see the design preview live. Move and zoom to fit.":["உங்கள் போன் கேலரி அல்லது கேமராவிலிருந்து புகைப்படங்களைச் சேர்த்து டிசைன் முன்னோட்டத்தை உடனே பாருங்கள். பொருந்த நகர்த்தி பெரிதாக்குங்கள்.","ഫോൺ ഗാലറിയിൽ നിന്നോ ക്യാമറയിൽ നിന്നോ ഫോട്ടോ ചേർത്ത് ഡിസൈൻ പ്രിവ്യൂ തത്സമയം കാണുക. ചേരുംവിധം നീക്കി സൂം ചെയ്യുക.","మీ ఫోన్ గ్యాలరీ లేదా కెమెరా నుండి ఫోటోలను జోడించి డిజైన్ ప్రివ్యూను వెంటనే చూడండి. సరిపోయేలా కదిలించి జూమ్ చేయండి.","ನಿಮ್ಮ ಫೋನ್ ಗ್ಯಾಲರಿ ಅಥವಾ ಕ್ಯಾಮೆರಾದಿಂದ ಫೋಟೋ ಸೇರಿಸಿ ಡಿಸೈನ್ ಪ್ರಿವ್ಯೂ ತಕ್ಷಣ ನೋಡಿ. ಹೊಂದುವಂತೆ ಸರಿಸಿ ಜೂಮ್ ಮಾಡಿ."],"On your wall":["உங்கள் சுவரில்","നിങ്ങളുടെ ഭിത്തിയിൽ","మీ గోడపై","ನಿಮ್ಮ ಗೋಡೆಯ ಮೇಲೆ"],"நீங்கள் upload செய்யும் போட்டோக்களை எடிட் செய்து WhatsApp-ல் அனுப்புவோம். நீங்கள் approve செய்த பிறகு மட்டுமே ஃப்ரேம் செய்வோம்.":["=","~","~","~"],"அனைத்து ஆர்டர்களுக்கும் Cash on Delivery வசதி உள்ளது.":["=","~","~","~"],"உங்கள் போட்டோக்களை எடிட் செய்து WhatsApp-ல் அனுப்புவோம். நீங்கள் approve செய்த பிறகு மட்டுமே ஃபிரேம் செய்வோம்.":["=","~","~","~"],"பார்சல் அனுப்புவதற்கு முன் ஃபிரேம் போட்டோ, பில் மற்றும் டிராக்கிங் விவரங்களை WhatsApp-ல் அனுப்புவோம்.":["=","~","~","~"],"எடிட்டிங் நேரம்: # மணி நேரம் (காலை # முதல் மாலை # வரை). மாலை # மணிக்கு பிறகு வரும் ஆர்டர்கள்: மறுநாள் காலை # மணி முதல்.":["=","~","~","~"],"எங்கள் அலுவலகம் தேனியில் உள்ளது. இந்தியா முழுவதும் டெலிவரி செய்கிறோம்.":["=","~","~","~"],"சரியான முழு முகவரியை கொடுக்கவும். அப்போதுதான் உங்கள் ஆர்டர் சரியாக டெலிவரி ஆகும்.":["=","~","~","~"],"இலவச ஷிப்பிங் சலுகை கிடைக்கிறது.":["=","~","~","~"],"உங்கள் ஆர்டர் செய்த நேரத்திலிருந்து # மணி நேரத்திற்குள் எடிட் செய்த போட்டோக்கள் WhatsApp-ல் அனுப்பப்படும்.":["=","~","~","~"],"எடிட்டிங் இன்று காலை # மணிக்கு தொடங்கும். அதிலிருந்து # மணி நேரத்திற்குள் போட்டோக்கள் அனுப்பப்படும்.":["=","~","~","~"],"இரவு # மணிக்கு மேல் ஆர்டர் வந்ததால் நாளை காலை # மணிக்கு எடிட்டிங் தொடங்கும். அதிலிருந்து # மணி நேரத்திற்குள் போட்டோக்கள் அனுப்பப்படும்.":["=","~","~","~"],"We will edit the photos you upload and send them to your WhatsApp. We will frame only after you approve.":["=","നിങ്ങൾ അപ്‌ലോഡ് ചെയ്യുന്ന ഫോട്ടോകൾ ഞങ്ങൾ എഡിറ്റ് ചെയ്ത് വാട്സ്ആപ്പിൽ അയക്കും. നിങ്ങൾ അംഗീകരിച്ച ശേഷം മാത്രം ഫ്രെയിം ചെയ്യും.","మీరు అప్‌లోడ్ చేసే ఫోటోలను మేము ఎడిట్ చేసి వాట్సాప్‌లో పంపిస్తాం. మీరు ఆమోదించిన తర్వాతే ఫ్రేమ్ చేస్తాం.","ನೀವು ಅಪ್‌ಲೋಡ್ ಮಾಡುವ ಫೋಟೋಗಳನ್ನು ನಾವು ಎಡಿಟ್ ಮಾಡಿ ವಾಟ್ಸಾಪ್‌ನಲ್ಲಿ ಕಳುಹಿಸುತ್ತೇವೆ. ನೀವು ಅನುಮೋದಿಸಿದ ನಂತರವೇ ಫ್ರೇಮ್ ಮಾಡುತ್ತೇವೆ."],"Choose your size":["உங்கள் அளவைத் தேர்வு செய்யுங்கள்","നിങ്ങളുടെ വലുപ്പം തിരഞ്ഞെടുക്കുക","మీ సైజును ఎంచుకోండి","ನಿಮ್ಮ ಗಾತ್ರವನ್ನು ಆರಿಸಿ"],"Edit design":["டிசைனை மாற்று","ഡിസൈൻ എഡിറ്റ് ചെയ്യുക","డిజైన్ ఎడిట్ చేయండి","ಡಿಸೈನ್ ಎಡಿಟ್ ಮಾಡಿ"]};
 var LI={ta:0,ml:1,te:2,kn:3},LG='en',LNM={en:'English',ta:'தமிழ்',ml:'മലയാളം',te:'తెలుగు',kn:'ಕನ್ನಡ'},LORD=['en','ta','ml','te','kn'],MO=null,TRA=['placeholder','aria-label','title'];
@@ -29908,6 +30252,25 @@ function seoSync(p){var b=(CAT&&CAT.name)||'Official Store',t=b+' | Official Sto
   if(path!='/'){if(lp!=path)history.replaceState(null,'',path+location.search+location.hash)}
   else if(pre)history.replaceState(null,'','/'+location.search+location.hash)}catch(e){}}
 function api(path,opt){return fetch(path,opt).then(function(r){return r.json().catch(function(){return{}}).then(function(d){if(!r.ok)throw new Error(d.error||'Something went wrong');return d})})}
+function shopEcom(){return !!(CAT&&CAT.store_type&&CAT.store_type!=='classic')}
+function shopPayMethods(){var a=CAT&&CAT.payment_methods;return a&&a.length?a:[{id:'cod',label:'Cash on Delivery (COD)',available:true}]}
+function shopSelectedPay(){var e=document.querySelector('input[name="pay_method"]:checked');return e?e.value:'cod'}
+function shopPayLabel(id){return id==='upi'?'UPI':id==='card'?'Card':'Cash on Delivery (COD)'}
+function shopAuthLoad(){return api('/api/shop/auth/me').then(function(d){SHOP_USER=d.customer||null;shopAccountButton();if(CAT&&SHOP_USER&&CART.length)cartPush()}).catch(function(){SHOP_USER=null})}
+function shopAccountButton(){
+ if(!CAT||!CAT.auth_required)return;var b=document.getElementById('shopUserBtn');if(!b){b=document.createElement('button');b.id='shopUserBtn';b.style.cssText='position:fixed;right:12px;bottom:12px;z-index:9998;border:0;border-radius:999px;padding:9px 14px;background:#7a1f2b;color:#fff;font:inherit;cursor:pointer';document.body.appendChild(b)}
+ b.textContent=SHOP_USER?('Logout '+SHOP_USER.name):'Login / Create password';b.onclick=SHOP_USER?function(){api('/api/shop/auth/logout',{method:'POST',body:'{}'}).then(function(){SHOP_USER=null;shopAccountButton();render()})}:function(){shopAuthPrompt(function(){render()})};
+}
+function shopAuthPrompt(after){
+ if(!CAT||!CAT.auth_required||SHOP_USER){if(after)after();return}
+ var old=document.getElementById('shopAuthModal');if(old)old.remove();var mode='login';
+ var m=document.createElement('div');m.id='shopAuthModal';m.style.cssText='position:fixed;inset:0;z-index:10000;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;padding:16px';
+ m.innerHTML='<div style="width:100%;max-width:400px;background:#fff;border-radius:16px;padding:18px;box-shadow:0 12px 40px rgba(0,0,0,.25)"><h2 style="margin:0 0 6px">Login to continue</h2><p style="margin:0 0 12px;color:#6b7280;font-size:13px">Use your mobile number and password to add to cart and place an order.</p><label class="l">Mobile number</label><input class="i" id="saMobile" type="tel" inputmode="numeric" placeholder="10 digit mobile"><div id="saNameWrap" style="display:none"><label class="l">Your name</label><input class="i" id="saName" placeholder="Name"></div><label class="l">Password</label><input class="i" id="saPassword" type="password" placeholder="At least 6 characters"><div id="saError" class="err" style="margin-top:8px"></div><button class="btn m" id="saSubmit" style="width:100%;margin-top:12px">Login</button><button class="btn o" id="saToggle" style="width:100%;margin-top:8px">New customer? Create password</button><button class="btn o" id="saCancel" style="width:100%;margin-top:8px">Cancel</button></div>';
+ document.body.appendChild(m);
+ function draw(){document.getElementById('saNameWrap').style.display=mode==='register'?'block':'none';document.getElementById('saSubmit').textContent=mode==='login'?'Login':'Create account';document.getElementById('saToggle').textContent=mode==='login'?'New customer? Create password':'Already registered? Login';document.getElementById('saError').textContent=''}
+ document.getElementById('saToggle').onclick=function(){mode=mode==='login'?'register':'login';draw()};document.getElementById('saCancel').onclick=function(){m.remove()};
+ document.getElementById('saSubmit').onclick=function(){var mob=digits(document.getElementById('saMobile').value),pw=document.getElementById('saPassword').value,nm=document.getElementById('saName').value.trim(),err=document.getElementById('saError'),btn=document.getElementById('saSubmit');if(mob.length!==10){err.textContent='Enter a valid 10 digit mobile number';return}if(pw.length<6){err.textContent='Password must be at least 6 characters';return}if(mode==='register'&&!nm){err.textContent='Enter your name';return}btn.disabled=true;err.textContent='';api(mode==='login'?'/api/shop/auth/login':'/api/shop/auth/register',{method:'POST',body:JSON.stringify({mobile:mob,password:pw,name:nm})}).then(function(d){SHOP_USER=d.customer;m.remove();shopAccountButton();if(CART.length)cartPush();if(after)after()}).catch(function(e){err.textContent=e.message;btn.disabled=false})};draw();
+}
 function prod(id){var l=CAT?CAT.products:[],i;for(i=0;i<l.length;i++)if(l[i].id==id)return l[i];return null}
 function minOpt(p){var m=p.options[0],i;for(i=0;i<p.options.length;i++)if(p.options[i].price<m.price)m=p.options[i];return m}
 function off(o){return o.mrp>o.price?Math.round((o.mrp-o.price)*100/o.mrp):0}
@@ -29915,14 +30278,19 @@ function RT(p){var r=p.design&&p.design.ratio;return (r&&r>0.4&&r<2.5&&p.image==
 var WAI='<svg class="wai" viewBox="0 0 24 24" aria-hidden="true"><path d="M17.47 14.38c-.3-.15-1.76-.87-2.03-.97-.27-.1-.47-.15-.67.15-.2.3-.77.97-.94 1.16-.17.2-.35.22-.64.08-.3-.15-1.26-.47-2.39-1.48-.88-.79-1.48-1.76-1.65-2.06-.17-.3-.02-.46.13-.6.13-.14.3-.35.45-.52.15-.17.2-.3.3-.5.1-.2.05-.37-.03-.52-.07-.15-.67-1.61-.92-2.2-.24-.58-.49-.5-.67-.51h-.57c-.2 0-.52.07-.79.37-.27.3-1.04 1.02-1.04 2.48 0 1.46 1.07 2.88 1.21 3.07.15.2 2.1 3.2 5.08 4.49.71.31 1.26.49 1.7.63.71.22 1.36.19 1.87.12.57-.09 1.76-.72 2.01-1.41.25-.7.25-1.29.17-1.41-.07-.13-.27-.2-.57-.35zM12.05 21.79h-.01a9.87 9.87 0 0 1-5.03-1.38l-.36-.21-3.74.98 1-3.65-.24-.37a9.86 9.86 0 0 1-1.51-5.26c0-5.45 4.44-9.88 9.89-9.88 2.64 0 5.12 1.03 6.99 2.9a9.83 9.83 0 0 1 2.89 6.99c0 5.45-4.44 9.88-9.88 9.88zm8.41-18.3A11.82 11.82 0 0 0 12.05 0C5.5 0 .16 5.34.16 11.89c0 2.1.55 4.14 1.59 5.95L.06 24l6.3-1.65a11.88 11.88 0 0 0 5.68 1.45h.01c6.55 0 11.89-5.34 11.89-11.89 0-3.18-1.24-6.16-3.48-8.42z"/></svg>';var ICN={shield:'<path d="M12 3l8 3v6c0 4.5-3.4 8.2-8 9-4.6-.8-8-4.5-8-9V6z"/><path d="M8.5 12l2.5 2.5 4.5-5"/>',cod:'<rect x="2.5" y="6" width="19" height="12" rx="2"/><circle cx="12" cy="12" r="2.6"/><path d="M6 9.5v5M18 9.5v5"/>',eye:'<path d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',truck:'<path d="M2.5 6.5h11v9h-11zM13.5 9.5h4l3 3v3h-7"/><circle cx="7" cy="17.5" r="1.8"/><circle cx="17" cy="17.5" r="1.8"/>',photo:'<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="M21 16l-5-5-8 8"/>',chat:'<path d="M4 5h16v11H9l-5 4z"/><path d="M8 9.5h8M8 12.5h5"/>'};function ic(n){return '<span class="tic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">'+(ICN[n]||'')+'</svg></span>'}
 var PKM=0;
 function noTa(t){t=String(t||'');for(var i=0;i<t.length;i++){var c=t.charCodeAt(i);if(c>=2944&&c<=3071)return ''}return t}
-function card(p){var o=minOpt(p),d=off(o);return '<div class="card'+(p.soldout?' so':'')+'" onclick="go('+String.fromCharCode(39)+'/p/'+p.id+String.fromCharCode(39)+')"><div class="im"><img src="'+esc(p.image)+'" alt="'+esc(p.name)+'" loading="lazy" decoding="async">'+(p.soldout?'<span class="tag" style="background:#6b7280;color:#fff">Out of stock</span>':(d?'<span class="tag">'+d+'% OFF</span>':''))+'</div><div class="bd"><div class="nm">'+esc(p.name)+'</div><div class="pr">'+(p.options.length>1?'<small>From </small>':'')+rs(o.price)+(o.mrp>o.price?'<s>'+rs(o.mrp)+'</s>':'')+'</div><span class="pill">Cash on Delivery</span><div class="cta">'+(p.soldout?'Out of stock':'View &amp; Order &rarr;')+'</div></div></div>'}
+function card(p){var o=minOpt(p),d=off(o);return '<div class="card'+(p.soldout?' so':'')+'" onclick="go('+String.fromCharCode(39)+'/p/'+p.id+String.fromCharCode(39)+')"><div class="im"><img src="'+esc(p.image)+'" alt="'+esc(p.name)+'" loading="lazy" decoding="async">'+(p.soldout?'<span class="tag" style="background:#6b7280;color:#fff">Out of stock</span>':(d?'<span class="tag">'+d+'% OFF</span>':''))+'</div><div class="bd"><div class="nm">'+esc(p.name)+'</div><div class="pr">'+(p.options.length>1?'<small>From </small>':'')+rs(o.price)+(o.mrp>o.price?'<s>'+rs(o.mrp)+'</s>':'')+'</div><span class="pill">'+(shopEcom()?'Card / UPI / COD':'Cash on Delivery')+'</span><div class="cta">'+(p.soldout?'Out of stock':'View &amp; Order &rarr;')+'</div></div></div>'}
 function recoRow(ex){var l=CAT&&CAT.products?CAT.products.filter(function(p){return p.id!=ex&&!p.soldout&&(p.design||p.offer)}):[];l.sort(function(a,b){return (b.design?1:0)-(a.design?1:0)});l=l.slice(0,10);if(!l.length)return '';return '<div class="rec"><h3>You may also like</h3><div class="rrow">'+l.map(card).join('')+'</div></div>'}
 function gridOf(l){if(!l.length)return '<div class="empty">No products found.</div>';return '<div class="grid">'+l.map(card).join('')+'</div>'}
 function REG(){return CAT.products.filter(function(p){return !p.offer})}
 function ALLP(){return CAT.products.slice()}
 function OFZ(){return CAT.products.filter(function(p){return p.offer})}
 function needed(p){var o=curOpt(p);return o&&o.photos>0?o.photos:(p.photos_needed||0)}
+function shopEcomHome(){
+ var label=CAT.store_type_label||'Online Store',methods=shopPayMethods().filter(function(m){return m.available}).map(function(m){return m.label}).join(' / ');
+ return '<section class="hero"><div class="wrap"><div class="hcopy"><div class="tam">'+esc(label)+'</div><h1>Shop your favourite products</h1><p>Choose a product, add it to cart and pay securely by Card, UPI or Cash on Delivery.</p><div class="hcta"><a class="btn big" onclick="go(&#39;/shop&#39;)">Shop All Products</a></div><div class="hsteps"><span><i>1</i>Choose product</span><span><i>2</i>Login &amp; add to cart</span><span><i>3</i>Card, UPI or COD</span></div></div><div class="hgal"><img src="'+esc((CAT.products[0]&&CAT.products[0].image)||'')+'" alt="Products"></div></div></section><div class="wrap"><div class="trust"><div><b>Card &amp; UPI</b>Secure online payment</div><div><b>Cash on Delivery</b>Pay when you receive</div><div><b>Easy test catalog</b>Editable products and prices</div><div><b>Order tracking</b>Updates on WhatsApp</div></div><div class="sec"><h2>All Products</h2><div class="sub">'+esc(methods||'Cash on Delivery')+'</div>'+gridOf(ALLP())+'</div></div>'
+}
 function pageHome(){
+ if(shopEcom())return shopEcomHome();
  var R=REG(),O=OFZ(),f=R.filter(function(p){return p.featured}),imgs=R.slice(0,4),HM=CAT.home||{};
  var h='<section class="hero"><div class="wrap"><div class="hcopy"><div class="tam">'+esc(noTa(HM.tam)||'Memories, beautifully framed')+'</div><h1>'+esc(HM.title||'Turn your favourite photos into beautiful frames')+'</h1><p>'+esc(HM.sub||'Send us your photos, we design, print, frame and deliver to your door. Pay only when you receive. Cash on Delivery available.')+'</p><div class="hcta"><a class="btn wa big" onclick="PKM=1;go(&#39;/shop&#39;)">'+WAI+'Order on WhatsApp</a><span class="hrv" id="hrv"></span></div><div class="hsteps"><span><i>1</i>Choose your model</span><span><i>2</i>Order on WhatsApp</span><span><i>3</i>Approve preview, pay on delivery</span></div></div><div class="hgal">';
  var tci=(CAT.collections||[]).filter(function(c){return c.thumb}),tri=0,tpi=0;
@@ -29936,10 +30304,15 @@ function pageHome(){
  h+='<div class="sec"><h2>All Products</h2><div class="sub">Cash on Delivery available on every order</div>'+gridOf(ALLP().slice(0,8))+(ALLP().length>8?'<div style="text-align:center;margin-top:12px"><a class="btn o" onclick="go(&#39;/shop&#39;)">View all products</a></div>':'')+'</div>';
  h+='<div class="sec"><h2>How it works</h2><div class="sub">Simple, safe and personal</div><div class="trust steps4"><div><span class="tic">1</span><b>Choose your model</b>Select your frame and size</div><div><span class="tic">2</span><b>Order on WhatsApp</b>One tap, no sign-up needed</div><div><span class="tic">3</span><b>Share your photos</b>Our designers prepare your preview</div><div><span class="tic">4</span><b>Approve and relax</b>We print, frame and deliver. Pay cash on delivery</div></div></div></div>';
  return h}
-function pageList(title,l,extra){return '<div class="wrap"><div class="sec"><h2>'+esc(title)+'</h2><div class="sub">'+l.length+' product(s) - Cash on Delivery</div>'+(extra||'')+gridOf(l)+'</div></div>'}
+function pageList(title,l,extra){return '<div class="wrap"><div class="sec"><h2>'+esc(title)+'</h2><div class="sub">'+l.length+' product(s) - '+(shopEcom()?'Card, UPI &amp; COD available':'Cash on Delivery')+'</div>'+(extra||'')+gridOf(l)+'</div></div>'}
 function descToggle(){var b=document.getElementById('descb'),l=document.getElementById('descl');if(!b||!l)return;var c=b.classList.toggle('clamp');l.textContent=c?'See more':'See less'}
+function shopEcomProduct(p){
+ if(!PICK.pid||PICK.pid!=p.id){PICK={pid:p.id,opt:p.options.length>1?'':p.options[0].label,qty:1,photos:[],img:0,note:'',design:null}}
+ var o=minOpt(p),methods=shopPayMethods().filter(function(m){return m.available}).map(function(m){return m.label}).join(' / ');
+ return '<div class="wrap"><div class="pg"><div class="gal"><div class="big"><img src="'+esc(p.image)+'" alt="'+esc(p.name)+'" style="width:100%;border-radius:14px"></div></div><div><div class="pill">'+esc(p.category)+'</div><h1>'+esc(p.name)+'</h1><div class="pr" style="font-size:22px">'+rs(o.price)+(o.mrp>o.price?' <s>'+rs(o.mrp)+'</s>':'')+'</div><p>'+esc(p.description)+'</p><div class="tbox"><b>'+esc(methods||'Cash on Delivery')+'</b><div>Login with your mobile number and password to add this product to cart.</div></div><div id="perr"></div><div class="row" style="margin-top:12px"><button class="btn m" onclick="szOpen()">Choose option / Add to Cart</button><button class="btn o" onclick="szOpen()">Buy Now</button></div><div class="cod" style="margin-top:14px">Secure checkout with Card, UPI or Cash on Delivery.</div></div></div></div>'
+}
 function pageProduct(id){
- var p=prod(id);if(!p)return '<div class="wrap"><div class="empty">Product not found. <a onclick="go(\\'/shop\\')">See all products</a></div></div>';
+ var p=prod(id);if(shopEcom()&&p)return shopEcomProduct(p);if(!p)return '<div class="wrap"><div class="empty">Product not found. <a onclick="go(\\'/shop\\')">See all products</a></div></div>';
  if(!PICK.pid||PICK.pid!=p.id){PICK={pid:p.id,opt:(p.options.length>1?'':(p.options.filter(function(x){return x.left!==0})[0]||p.options[0]).label),qty:1,photos:[],img:0,note:'',design:null}}
  var h='<div class="wrap"><div class="pg"><div class="gal"><div class="big" id="big"></div><div class="thumbs" id="thumbs"></div></div><div><div class="pill" style="margin:0 0 6px">'+esc(p.category)+'</div><h1>'+esc(p.name)+'</h1><a class="prv" id="prv" onclick="go(&#39;/reviews&#39;)"></a><div class="pr" id="pp" style="font-size:20px;margin-top:6px"></div>';
  if(!p.design)h+=etaBox();
@@ -30035,12 +30408,12 @@ function cuSend(){var c=CDS.map(function(d){return d.code}).filter(Boolean);if(!
 function goDz(id){var p=prod(id);if(!p)return;if(PICK.pid!=id)PICK={pid:id,opt:(p.options.length>1?'':(p.options.filter(function(x){return x.left!==0})[0]||p.options[0]).label),qty:1,photos:[],img:0,note:'',design:null};DZAUTO=p.soldout?0:id;go('/p/'+id)}
 function szOpen(){var p=prod(PICK.pid);if(!p)return;szClose();var o=document.createElement('div');o.id='szov';o.className='szov';o.innerHTML='<div class="szb" onclick="szClose()"></div><div class="szs" id="szs"></div>';document.body.appendChild(o);szDraw()}
 function szClose(){var o=document.getElementById('szov');if(o)o.remove()}
-function szPick(i){var p=prod(PICK.pid);if(!p||p.options[i].left===0)return;PICK.opt=p.options[i].label;drawProd(p);szDraw()}
-function szQty(d){PICK.qty=Math.min(20,Math.max(1,PICK.qty+d));drawProd(prod(PICK.pid));szDraw()}
+function szPick(i){var p=prod(PICK.pid);if(!p||p.options[i].left===0)return;PICK.opt=p.options[i].label;if(shopEcom()){szDraw();return}drawProd(p);szDraw()}
+function szQty(d){PICK.qty=Math.min(20,Math.max(1,PICK.qty+d));if(shopEcom()){szDraw();return}drawProd(prod(PICK.pid));szDraw()}
 function szGo(buy){var p=prod(PICK.pid);if(!p)return;if(!PICK.opt&&p.options.length>1){var e=document.getElementById('szerr');if(e)e.textContent='Please select a model / size first.';return}szClose();addCart(buy)}
 function szEdit(){szClose();openDesigner()}
 function szDraw(){var p=prod(PICK.pid),b=document.getElementById('szs');if(!b||!p)return;var o=curOpt(p),sel=!!PICK.opt||p.options.length<2;
- b.innerHTML='<div class="szh"><img src="'+(PICK.design?PICK.design.thumb:'')+'" alt=""><div><b>Choose your size</b><div class="szp">'+(sel?rs(o.price*PICK.qty)+(o.mrp>o.price?'<s>'+rs(o.mrp*PICK.qty)+'</s>':''):'Rs --')+'</div></div></div><div class="chips">'+p.options.map(function(x,i){return '<div class="chip'+(x.label==PICK.opt?' on':'')+'" onclick="szPick('+i+')"'+(x.left===0?' style="opacity:.45;text-decoration:line-through"':'')+'>'+esc(x.label)+(x.pop?'<span class="pop">Most Loved</span>':'')+(x.left===0?' (sold out)':'')+'</div>'}).join('')+'</div><div class="qty"><button onclick="szQty(-1)">-</button><span>'+PICK.qty+'</span><button onclick="szQty(1)">+</button></div><div id="szerr" class="szerr"></div><div class="row" style="margin-top:0"><button class="btn o" onclick="szGo(false)">Add to Cart</button><button class="btn" onclick="szGo(true)">Buy Now (COD)</button></div><a class="sze" onclick="szEdit()">Edit design</a>'}
+ b.innerHTML='<div class="szh"><img src="'+(PICK.design?PICK.design.thumb:'')+'" alt=""><div><b>Choose your size</b><div class="szp">'+(sel?rs(o.price*PICK.qty)+(o.mrp>o.price?'<s>'+rs(o.mrp*PICK.qty)+'</s>':''):'Rs --')+'</div></div></div><div class="chips">'+p.options.map(function(x,i){return '<div class="chip'+(x.label==PICK.opt?' on':'')+'" onclick="szPick('+i+')"'+(x.left===0?' style="opacity:.45;text-decoration:line-through"':'')+'>'+esc(x.label)+(x.pop?'<span class="pop">Most Loved</span>':'')+(x.left===0?' (sold out)':'')+'</div>'}).join('')+'</div><div class="qty"><button onclick="szQty(-1)">-</button><span>'+PICK.qty+'</span><button onclick="szQty(1)">+</button></div><div id="szerr" class="szerr"></div><div class="row" style="margin-top:0"><button class="btn o" onclick="szGo(false)">Add to Cart</button><button class="btn" onclick="szGo(true)">Buy Now</button></div><a class="sze" onclick="szEdit()">Edit design</a>'}
 var ZF={};
 function zfId(){return 'z'+Date.now()+String(Math.floor(Math.random()*1000))}
 function zfMake(uid,src,cart,restore){
@@ -30165,10 +30538,10 @@ function pxVC(id){var p=prod(id);if(!p||PXVC==p.id)return;PXVC=p.id;px('ViewCont
 function pxIC(){var c=cartLines();if(!c.lines.length)return;px('InitiateCheckout',{content_ids:c.lines.map(function(l){return String(l.p.id)}),content_type:'product',num_items:c.lines.length,value:c.total,currency:'INR'})}
 function pxPurchase(){var d={};try{d=JSON.parse(sessionStorage.getItem('pvlast')||'{}')}catch(e){}if(!d.no)return;var k='pvpx_'+d.no;try{if(sessionStorage.getItem(k))return;sessionStorage.setItem(k,'1')}catch(e){}px('Purchase',{value:d.total,currency:'INR',content_type:'product',order_id:d.no},d.no)}
 var CSAVE=null;
-function cartPush(){var m=digits(gv('f_mobile'));if(m.length>10)m=m.slice(m.length-10);if(m.length!=10||!CART.length)return;
+function cartPush(){var m=SHOP_USER&&SHOP_USER.mobile?SHOP_USER.mobile:digits(gv('f_mobile'));if(m.length>10)m=m.slice(m.length-10);var nm=SHOP_USER&&SHOP_USER.name?SHOP_USER.name:gv('f_name');if(m.length!=10||!CART.length)return;
  var items=CART.map(function(it){return {product_id:it.pid,option:it.opt,qty:it.qty}});
- var sig=m+JSON.stringify(items)+gv('f_name');if(sig==CSAVE)return;CSAVE=sig;
- try{fetch('/api/shop/cart-save',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({mobile:m,name:gv('f_name'),items:items})}).catch(function(){})}catch(e){}}
+ var sig=m+JSON.stringify(items)+nm;if(sig==CSAVE)return;CSAVE=sig;
+ try{fetch('/api/shop/cart-save',{method:'POST',headers:{'content-type':'application/json'},credentials:'same-origin',body:JSON.stringify({mobile:m,name:nm,items:items})}).catch(function(){})}catch(e){}}
 function loadAddr(){try{return JSON.parse(localStorage.getItem('pv_addr')||'null')}catch(e){return null}}
 function svBox(){var a=loadAddr();if(!a||!a.name)return '';return '<div class="f1" id="sv_box" style="background:#ecfdf5;border:1px solid #86efac;border-radius:12px;padding:10px 12px;font-size:13.5px"><b>Use your last address?</b><div style="margin:4px 0 8px;color:#166534">'+esc(a.name)+', '+esc(a.vil||'')+' - '+esc(a.pin||'')+'</div><button type="button" class="btn m" style="padding:8px 14px" onclick="useAddr()">Use this address</button> <a onclick="clrAddr()" style="margin-left:10px;cursor:pointer;font-size:12.5px;color:#991b1b">Remove saved</a></div>'}
 function useAddr(){var a=loadAddr();if(!a)return;var m={f_name:'name',f_alt:'alt',f_door:'door',f_street:'street',f_land:'land',f_vil:'vil',f_dist:'dist',f_pin:'pin'};Object.keys(m).forEach(function(id){var e=document.getElementById(id);if(e){e.value=a[m[id]]||'';e.dataset.auto=''}});var sm=document.getElementById('f_same'),wm=document.getElementById('f_mobile');if(sm&&wm){var same=!a.wa||a.wa==a.alt;sm.checked=same;wm.value=a.wa||a.alt||'';syncWa()}var b=document.getElementById('sv_box');if(b)b.style.display='none';pinFill()}
@@ -30200,6 +30573,7 @@ function askClose(){var o=document.getElementById('askp');if(o)o.remove()}
 function askGo(){askClose();var p=prod(PICK.pid);if(!p)return;if(p.options.length>1&&!PICK.opt){var c=document.getElementById('chips');if(c){c.classList.add('miss');c.scrollIntoView({behavior:'smooth',block:'center'})}perr('Please select a model / size first.');return}waGo()}
 function sbGo(){waGo()}
 function waGo(){
+ if(shopEcom()){szOpen();return}
  var p=prod(PICK.pid);if(!p||p.soldout)return;if(needSize(p))return;
  var cur=curOpt(p),ix=p.options.indexOf(cur);if(ix<0)ix=0;
  if(cur&&cur.left===0){perr('This size is sold out. Please choose another size.');return}
@@ -30212,26 +30586,27 @@ function waGo(){
  window.open('https://wa.me/'+WA+'?text='+encodeURIComponent(m),'_blank');
 }
 function addCart(buy){
+ if(CAT&&CAT.auth_required&&!SHOP_USER){shopAuthPrompt(function(){addCart(buy)});return}
  var p=prod(PICK.pid),n=needed(p),got=0,i;
  if(needSize(p))return;
  var cur=p.options.filter(function(x){return x.label==PICK.opt})[0];if(cur&&cur.left===0){perr('This size is sold out. Please choose another size.');return}
  if(p.design&&!PICK.design){perr('Please customize your design first. Tap Customize Now.');return}
  for(i=0;i<n;i++)if(PICK.photos[i]&&PICK.photos[i].key)got++;
- if(got<n){perr('Please upload '+n+' photo'+(n>1?'s':'')+' to continue.');var sl=document.querySelectorAll('#slots .slot');for(i=0;i<sl.length;i++)if(!(PICK.photos[i]&&PICK.photos[i].key))sl[i].classList.add('miss');if(sl[0])sl[0].scrollIntoView({behavior:'smooth',block:'center'});return}
+ if(got<n){perr('Please upload '+n+' photo'+(n>1?'s':'')+' to continue.');return}
  var note=document.getElementById('pnote');
  CART.push({pid:p.id,opt:PICK.opt,qty:PICK.qty,photos:PICK.photos.slice(0,n).filter(function(x){return x&&x.key}),note:note?note.value:'',design:p.design?PICK.design:null});
  var ao=null;p.options.forEach(function(x){if(x.label==PICK.opt)ao=x});px('AddToCart',{content_ids:[String(p.id)],content_name:p.name,content_type:'product',value:(ao?ao.price:0)*PICK.qty,currency:'INR'});
  if(p.design&&PICK.design&&PICK.design.uid&&ZF[PICK.design.uid])ZF[PICK.design.uid].cart=true;
- hit('cart');saveCart();PICK={};go(buy?'/checkout':'/cart')}
+ hit('cart');saveCart();cartPush();PICK={};go(buy?'/checkout':'/cart')}
 function cartLines(){var out=[],t=0;CART.forEach(function(it,ix){var p=prod(it.pid);if(!p)return;var o=null;p.options.forEach(function(x){if(x.label==it.opt)o=x});if(!o)return;out.push({ix:ix,p:p,o:o,it:it});t+=o.price*it.qty});return {lines:out,total:t}}
 function cartThumbs(l){var t=(l.it.photos||[]).filter(function(x){return x&&x.thumb});if(!t.length)return '';return '<div style="display:flex;gap:5px;margin:6px 0;flex-wrap:wrap">'+t.map(function(x){return '<img src="'+esc(x.thumb)+'" onerror="this.remove()" loading="lazy" decoding="async" style="width:40px;height:40px;object-fit:cover;border-radius:6px;border:1px solid var(--line)">'}).join('')+'</div>'}
 function togSrch(){var s=document.querySelector('.srch');if(!s)return;s.classList.toggle('open');if(s.classList.contains('open')){var q=document.getElementById('q');if(q)q.focus()}}
 function pageCart(){
  var c=cartLines();
- if(!c.lines.length)return '<div class="wrap"><div class="empty"><h2>Your cart is empty</h2><p>Add a product to start your Cash on Delivery order.</p><a class="btn" onclick="go(\\'/shop\\')">Shop Now</a></div></div>';
+ if(!c.lines.length)return '<div class="wrap"><div class="empty"><h2>Your cart is empty</h2><p>Add a product to start your order.</p><a class="btn" onclick="go(&#39;/shop&#39;)">Shop Now</a></div></div>';
  var h='<div class="wrap"><div class="sec"><h2>Your Cart</h2></div><div class="two"><div class="panel">';
- c.lines.forEach(function(l){h+='<div class="ci"><div class="t" style="background-image:url('+(l.it.design?l.it.design.thumb:esc(l.p.image))+');background-size:'+(l.it.design?'contain':'cover')+';background-repeat:no-repeat;background-position:center"></div><div class="x"><b>'+esc(l.p.name)+'</b><div style="font-size:12.5px;color:var(--mut)">'+(l.o.label!=l.p.name?'Size: '+esc(l.o.label)+' | ':'')+(l.it.design?'Your custom design':'Photos: '+l.it.photos.length)+'</div>'+cartThumbs(l)+'<div class="pr">'+rs(l.o.price)+' x '+l.it.qty+' = '+rs(l.o.price*l.it.qty)+'</div>'+(l.it.design?'<button class="rm" style="color:var(--m);margin-right:14px" onclick="editItem('+l.ix+')">Edit design</button>':'')+'<button class="rm" onclick="rmItem('+l.ix+')">Remove</button></div></div>'});
- h+='</div><div class="panel"><div class="tot"><span>Subtotal</span><span>'+rs(c.total)+'</span></div><div class="tot"><span>Payment</span><span>Cash on Delivery</span></div>'+(codAmt()?'<div class="tot"><span>COD Charges</span><span>'+rs(codAmt())+'</span></div>':'')+'<div class="tot b"><span>Total to pay on delivery</span><span>'+rs(c.total+codAmt())+'</span></div><div class="cod">Cash on Delivery available. You pay when the parcel reaches you.</div><a class="btn" style="display:block" onclick="go(\\'/checkout\\')">Proceed to Checkout</a><a class="btn o" style="display:block;margin-top:10px" onclick="go(\\'/shop\\')">Add more products</a></div></div></div>';
+ c.lines.forEach(function(l){h+='<div class="ci"><div class="t" style="background-image:url('+(l.it.design?l.it.design.thumb:esc(l.p.image))+');background-size:cover;background-position:center"></div><div class="x"><b>'+esc(l.p.name)+'</b><div style="font-size:12.5px;color:var(--mut)">'+(l.o.label!=l.p.name?'Option: '+esc(l.o.label)+' | ':'')+(l.it.design?'Your custom design':'Qty: '+l.it.qty)+'</div>'+cartThumbs(l)+'<div class="pr">'+rs(l.o.price)+' x '+l.it.qty+' = '+rs(l.o.price*l.it.qty)+'</div>'+(l.it.design?'<button class="rm" onclick="editItem('+l.ix+')">Edit design</button>':'')+'<button class="rm" onclick="rmItem('+l.ix+')">Remove</button></div></div>'});
+ h+='</div><div class="panel"><div class="tot"><span>Subtotal</span><span>'+rs(c.total)+'</span></div><div class="tot"><span>Payment</span><span>'+(shopEcom()?'Card, UPI or COD':'Cash on Delivery')+'</span></div><div class="tot b"><span>Total</span><span>'+rs(c.total)+'</span></div><div class="cod">'+(shopEcom()?'Choose Card, UPI or Cash on Delivery at checkout.':'Cash on Delivery available. You pay when the parcel reaches you.')+'</div>'+(CAT.auth_required&&!SHOP_USER?'<p class="muted">Login or create a password before checkout.</p>':'')+'<a class="btn" style="display:block" onclick="go(&#39;/checkout&#39;)">Proceed to Checkout</a><a class="btn o" style="display:block;margin-top:10px" onclick="go(&#39;/shop&#39;)">Add more products</a></div></div></div>';
  return h}
 function rmItem(i){var it=CART[i];if(it&&it.design&&it.design.uid)zfDel(it.design.uid);CART.splice(i,1);saveCart();render()}
 function fld(id,lab,ph,cls,type){return '<div class="'+(cls||'')+'"><label class="l" for="'+id+'">'+lab+'</label><input class="i" id="'+id+'" placeholder="'+(ph||'')+'" '+(type?'type="'+type+'" ':'')+'></div>'}
@@ -30248,40 +30623,64 @@ function policyBox(){var e=editEta();
  +'<li style="margin-bottom:8px"><b>We will edit your photos and send them to your WhatsApp. We will frame only after you approve.</b></li>'
  +'<li style="margin-bottom:8px"><b>Before sending the parcel, we will send you the frame photo, bill and tracking details on WhatsApp.</b></li>'
  +'<li><b>Standard support hours apply.</b></li></ul></div>'}
+function shopPayMethodChange(){
+ var pay=shopSelectedPay(),c=cartLines(),total=c.total+(pay==='cod'?codAmt():0),t=document.getElementById('payTotal'),w=document.getElementById('codConfirmWrap'),b=document.getElementById('placeb');
+ if(t)t.innerHTML=rs(total);if(w)w.style.display=pay==='cod'?'flex':'none';if(b)b.textContent='Place Order'+(pay==='cod'?' (Cash on Delivery)':pay==='upi'?' (UPI)':' (Card)');
+}
 function pageCheckout(){
- var c=cartLines();if(!c.lines.length)return pageCart();
- var h='<div class="wrap"><div class="sec"><h2>Checkout</h2><div class="sub">Cash on Delivery - no payment now</div></div><div class="two"><div class="panel"><div id="cerr3"></div><div class="fg">'
- +svBox()+'<div class="f1" style="border:2px solid #b45309;background:#fff7e0;border-radius:12px;padding:10px 12px;font-size:13.5px;line-height:1.5"><b>Please enter your correct full address. Only then your order will be delivered correctly.</b></div>'+fld('f_name','Full name *','Name','f1')+fld('f_alt','Contact number *','10 digit mobile number (for delivery)','f1','tel')+'<label class="f1" style="display:flex;gap:8px;align-items:center;font-size:13.5px;margin:-4px 0 2px;cursor:pointer"><input type="checkbox" id="f_same" checked onchange="syncWa()"> WhatsApp number is same as contact number</label><div class="f1" id="wa_wrap" style="display:none">'+fld('f_mobile','WhatsApp number *','10 digit WhatsApp number','','tel')+'</div>'
- +fld('f_door','Door no / House name *','','f1')+fld('f_street','Street *','','f1')+fld('f_land','Landmark','Optional','f1')+fld('f_pin','Pincode *','6 digits','f1','tel')+'<div class="f1" id="pin_st" style="font-size:12px;color:#15803d;margin-top:-6px"></div><datalist id="vil_list"></datalist>'+fld('f_vil','Village / Area *','')+fld('f_dist','City / District *','')
- +'<label class="f1" style="display:flex;gap:8px;align-items:center;font-size:13.5px;cursor:pointer"><input type="checkbox" id="f_save" checked> Save this address for next time (on this phone)</label>'
- +'<div class="f1"><label class="l" for="f_note">Order note</label><textarea class="i" id="f_note" rows="2" placeholder="Anything we should know"></textarea></div><div class="f1" style="font-size:12px;color:var(--mut)">By giving your WhatsApp number you agree to receive order updates and reminders on WhatsApp.</div></div>'
- +'<label style="display:flex;gap:10px;margin-top:14px;font-size:13.5px;align-items:flex-start;background:#fff7e0;border:1px solid #ecd48a;border-radius:12px;padding:10px 12px"><input type="checkbox" id="f_cod" style="margin-top:4px"><span><b>I agree. This is a Cash on Delivery order. I will approve the edited photos before framing.</b></span></label><div id="cerr"></div></div>'
- +'<div class="panel"><b>Order Summary</b>';
- c.lines.forEach(function(l){h+='<div class="tot"><span>'+esc(l.p.name)+' ('+esc(l.o.label)+')'+(l.it.qty>1?' x'+l.it.qty:'')+'</span><span>'+rs(l.o.price*l.it.qty)+'</span></div>'});
- h+=(codAmt()?'<div class="tot"><span>COD Charges</span><span>'+rs(codAmt())+'</span></div>':'<div class="tot"><span>Shipping</span><span><s style="color:#888">Rs 89</s> <b style="color:#15803d">Rs 0 - FREE</b></span></div><div style="font-size:12.5px;color:#15803d;margin:2px 0 6px">Free shipping offer available.</div>')+'<div id="dlv_sum" style="font-size:12.5px;color:#15803d;font-weight:600;margin:0 0 8px"></div><div class="tot b"><span>Pay on delivery</span><span>'+rs(c.total+codAmt())+'</span></div><div id="cerr2"></div><button class="btn m" id="placeb" style="width:100%;margin-top:12px" onclick="placeOrder()">Place Order (Cash on Delivery)</button></div></div></div>';
- return h}
+ var c=cartLines();if(!c.lines.length)return pageCart();var methods=shopPayMethods(),chosen=null;
+ methods.forEach(function(m){if(m.available&&!chosen)chosen=m});if(!chosen)chosen=methods[0]||{id:'cod',label:'Cash on Delivery (COD)',available:true};
+ var payHtml=methods.map(function(m){return '<label style="display:flex;gap:8px;align-items:center;padding:7px 0;opacity:'+(m.available?1:.5)+'"><input type="radio" name="pay_method" value="'+m.id+'" onchange="shopPayMethodChange()"'+(m.id===chosen.id?' checked':'')+(m.available?'':' disabled')+'> <span>'+esc(m.label)+(m.available?'':' (not configured)')+'</span></label>'}).join('');
+ var agree=shopEcom()?'I agree to place this order.':'I agree. This is a Cash on Delivery order. I will approve the edited photos before framing.';
+ var h='<div class="wrap"><div class="sec"><h2>Checkout</h2><div class="sub">'+(shopEcom()?'Card, UPI or Cash on Delivery':'Cash on Delivery - no payment now')+'</div></div><div class="two"><div class="panel"><div id="cerr3"></div><div class="fg">'
+ +svBox()+'<div class="f1" style="border:2px solid #b45309;background:#fff7e0;border-radius:12px;padding:10px 12px;font-size:13.5px"><b>Please enter your correct full address.</b></div>'+fld('f_name','Full name *','Name','f1')+fld('f_alt','Contact number *','10 digit mobile number (for delivery)','f1','tel')+'<label class="f1" style="display:flex;gap:8px;align-items:center;font-size:13.5px"><input type="checkbox" id="f_same" checked onchange="syncWa()"> WhatsApp number is same as contact number</label><div class="f1" id="wa_wrap" style="display:none">'+fld('f_mobile','WhatsApp number *','10 digit WhatsApp number','','tel')+'</div>'
+ +fld('f_door','Door no / House name *','','f1')+fld('f_street','Street *','','f1')+fld('f_land','Landmark','Optional','f1')+fld('f_pin','Pincode *','6 digits','f1','tel')+'<div class="f1" id="pin_st" style="font-size:12px;color:#15803d"></div><datalist id="vil_list"></datalist>'+fld('f_vil','Village / Area *','')+fld('f_dist','City / District *','')+'<label class="f1" style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="f_save" checked> Save this address for next time</label><div class="f1"><label class="l">Order note</label><textarea class="i" id="f_note" rows="2"></textarea></div></div>'
+ +'<div class="f1" style="margin-top:12px"><b>Payment method</b>'+payHtml+'</div><label id="codConfirmWrap" style="display:flex;gap:10px;margin-top:10px;background:#fff7e0;border:1px solid #ecd48a;border-radius:12px;padding:10px"><input type="checkbox" id="f_cod"><span><b>'+agree+'</b></span></label><div id="cerr"></div></div>'
+ +'<div class="panel"><b>Order Summary</b>';c.lines.forEach(function(l){h+='<div class="tot"><span>'+esc(l.p.name)+' ('+esc(l.o.label)+')'+(l.it.qty>1?' x'+l.it.qty:'')+'</span><span>'+rs(l.o.price*l.it.qty)+'</span></div>'});
+ h+='<div class="tot b"><span>Total</span><span id="payTotal">'+rs(c.total+(chosen.id==='cod'?codAmt():0))+'</span></div><div id="cerr2"></div><button class="btn m" id="placeb" style="width:100%;margin-top:12px" onclick="placeOrder()">Place Order</button></div></div></div>';
+ setTimeout(function(){if(SHOP_USER){var n=document.getElementById('f_name'),a=document.getElementById('f_alt'),m=document.getElementById('f_mobile');if(n&&!n.value)n.value=SHOP_USER.name;if(a&&!a.value)a.value=SHOP_USER.mobile;if(m&&!m.value)m.value=SHOP_USER.mobile;syncWa()}shopPayMethodChange()},0);return h}
 function gv(id){var e=document.getElementById(id);return e?String(e.value||'').trim():''}
+function shopRazorpayCheckout(d,payload,onSuccess,onError){
+ var completed=false;
+ function open(){
+  if(!window.Razorpay){onError('Online payment could not load. Please choose Cash on Delivery.');return}
+  try{
+   var r=new window.Razorpay({
+    key:d.key_id,amount:d.amount,currency:d.currency||'INR',name:(CAT&&CAT.name)||'Online Store',description:'Order payment',order_id:d.order_id,
+    handler:function(resp){
+     completed=true;payload.razorpay_order_id=resp.razorpay_order_id;payload.razorpay_payment_id=resp.razorpay_payment_id;payload.razorpay_signature=resp.razorpay_signature;
+     api('/api/shop/order',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(payload)}).then(onSuccess).catch(function(e){onError(e.message)});
+    },
+    modal:{ondismiss:function(){if(!completed)onError('Payment window closed. You can try again or choose Cash on Delivery.')}},
+    method:{card:payload.payment_method==='card',upi:payload.payment_method==='upi',netbanking:false,wallet:false,emi:false,paylater:false},
+    prefill:{name:payload.address&&payload.address.name||'',contact:payload.mobile||''},theme:{color:'#7a1f2b'}
+   });
+   r.on('payment.failed',function(){if(!completed)onError('Payment failed. Please try again or choose Cash on Delivery.')});r.open();
+  }catch(e){onError(e.message||'Could not open payment window')}
+ }
+ if(window.Razorpay){open();return}
+ var old=document.getElementById('rzpCheckoutScript');if(old){old.addEventListener('load',open);old.addEventListener('error',function(){onError('Online payment could not load')});return}
+ var s=document.createElement('script');s.id='rzpCheckoutScript';s.src='https://checkout.razorpay.com/v1/checkout.js';s.onload=open;s.onerror=function(){onError('Online payment could not load')};document.head.appendChild(s)
+}
 function placeOrder(){
- var b=document.getElementById('placeb'),ce=document.getElementById('cerr');
- function bad(m){var eh='<div class="err">'+esc(m)+'</div>';ce.innerHTML=eh;var c2=document.getElementById('cerr2');if(c2)c2.innerHTML=eh;var c4=document.getElementById('cerr3');if(c4)c4.innerHTML=eh;b.disabled=false;b.textContent='Place Order (Cash on Delivery)'}
- syncWa();var mob=digits(gv('f_mobile'));if(mob.length>10)mob=mob.slice(mob.length-10);
- var alt=digits(gv('f_alt'));if(alt.length>10)alt=alt.slice(alt.length-10);
+ var b=document.getElementById('placeb'),ce=document.getElementById('cerr'),pay=shopSelectedPay();
+ function bad(m){var eh='<div class="err">'+esc(m)+'</div>';if(ce)ce.innerHTML=eh;var c2=document.getElementById('cerr2');if(c2)c2.innerHTML=eh;var c4=document.getElementById('cerr3');if(c4)c4.innerHTML=eh;if(b){b.disabled=false;b.textContent='Place Order'+(pay==='cod'?' (Cash on Delivery)':pay==='upi'?' (UPI)':' (Card)')}}
+ if(CAT.auth_required&&!SHOP_USER){shopAuthPrompt(function(){placeOrder()});return}
+ syncWa();var mob=SHOP_USER&&SHOP_USER.mobile?SHOP_USER.mobile:digits(gv('f_mobile'));if(mob.length>10)mob=mob.slice(mob.length-10);var alt=digits(gv('f_alt'));if(alt.length>10)alt=alt.slice(alt.length-10);
  var miss=[],ids=[];function need(id,lab,okv){var e=document.getElementById(id);var ok=okv===undefined?!!gv(id):okv;if(e)e.classList.toggle('miss',!ok);if(!ok){miss.push(lab);ids.push(id)}}
- need('f_name','Name');need('f_alt','Contact number (10 digits)',alt.length==10);
- var sm=document.getElementById('f_same');if(!(sm&&sm.checked))need('f_mobile','WhatsApp number (10 digits)',mob.length==10);
- need('f_door','Door no / House name');need('f_street','Street');need('f_pin','Pincode (6 digits)',digits(gv('f_pin')).length==6);need('f_vil','Village / Area');need('f_dist','City / District');
- if(miss.length){var fe=document.getElementById(ids[0]);bad('Please fill all mandatory fields (*): '+miss.join(', ')+'.');var tp=document.getElementById('cerr3');if(tp){var y=tp.getBoundingClientRect().top+window.pageYOffset-150;window.scrollTo({top:Math.max(0,y),behavior:'smooth'})}try{if(fe)fe.focus({preventScroll:true})}catch(e){}return}
- if(!document.getElementById('f_cod').checked){var cb=document.getElementById('f_cod');cb.scrollIntoView({behavior:'smooth',block:'center'});return bad('Please tick the confirmation box (I agree) to place your order.')}
- b.disabled=true;b.textContent='Placing order...';ce.innerHTML='';var c3=document.getElementById('cerr2');if(c3)c3.innerHTML='';var c5=document.getElementById('cerr3');if(c5)c5.innerHTML='';
- var items=CART.map(function(it){return {product_id:it.pid,option:it.opt,qty:it.qty,note:it.note,photos:it.photos.map(function(x){return x.key}),design_key:it.design?it.design.key:'',design_data:it.design?it.design.data:null}});
+ need('f_name','Name');need('f_alt','Contact number (10 digits)',alt.length==10);var sm=document.getElementById('f_same');if(!(sm&&sm.checked))need('f_mobile','WhatsApp number (10 digits)',mob.length==10);need('f_door','Door no / House name');need('f_street','Street');need('f_pin','Pincode (6 digits)',digits(gv('f_pin')).length==6);need('f_vil','Village / Area');need('f_dist','City / District');
+ if(miss.length){bad('Please fill all mandatory fields (*): '+miss.join(', ')+'.');return}if(pay==='cod'&&!document.getElementById('f_cod').checked){bad('Please tick the Cash on Delivery confirmation.');return}
+ if(b)b.disabled=true;if(b)b.textContent='Placing order...';if(ce)ce.innerHTML='';
+ var items=CART.map(function(it){return {product_id:it.pid,option:it.opt,qty:it.qty,note:it.note,photos:(it.photos||[]).map(function(x){return x.key}),design_key:it.design?it.design.key:'',design_data:it.design?it.design.data:null}});
  var svA={name:gv('f_name'),alt:alt,wa:mob,door:gv('f_door'),street:gv('f_street'),land:gv('f_land'),vil:gv('f_vil'),dist:gv('f_dist'),pin:digits(gv('f_pin'))},svOn=!!(document.getElementById('f_save')&&document.getElementById('f_save').checked);
- api('/api/shop/order',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({fbp:ck('_fbp'),fbc:pxFbc(),url:location.href,mobile:mob,cod_ok:true,note:gv('f_note'),items:items,address:{name:gv('f_name'),delivery_mobile:alt,alt_mobile:'',door_no:gv('f_door'),landmark:gv('f_land'),street:gv('f_street'),village:gv('f_vil'),district:gv('f_dist'),pincode:digits(gv('f_pin'))}})})
- .then(function(d){try{if(svOn)localStorage.setItem('pv_addr',JSON.stringify(svA));else localStorage.removeItem('pv_addr')}catch(e){}CART=[];saveCart();try{sessionStorage.setItem('pvlast',JSON.stringify({no:d.order_no,total:d.total,mob:mob}))}catch(e){}go('/done')}).catch(function(e){bad(e.message)})}
+ var payload={fbp:ck('_fbp'),fbc:pxFbc(),url:location.href,mobile:mob,cod_ok:pay==='cod',payment_method:pay,note:gv('f_note'),items:items,address:{name:gv('f_name'),delivery_mobile:alt,alt_mobile:'',door_no:gv('f_door'),landmark:gv('f_land'),street:gv('f_street'),village:gv('f_vil'),district:gv('f_dist'),pincode:digits(gv('f_pin'))}};
+ function done(d){try{if(svOn)localStorage.setItem('pv_addr',JSON.stringify(svA));else localStorage.removeItem('pv_addr')}catch(e){}CART=[];saveCart();try{sessionStorage.setItem('pvlast',JSON.stringify({no:d.order_no,total:d.total,mob:mob,pay:d.payment_method||pay,status:d.payment_status||'pending'}))}catch(e){}go('/done')}
+ function post(data){return api('/api/shop/order',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(data)})}
+ post(payload).then(function(d){if(d.payment_required)shopRazorpayCheckout(d,payload,done,bad);else done(d)}).catch(function(e){bad(e.message)})
+}
 function pageDone(){
- var d={};try{d=JSON.parse(sessionStorage.getItem('pvlast')||'{}')}catch(e){}
- if(!d.no)return pageHome();
- var msg='Hi, I placed order '+d.no+' on your website.';
- return '<div class="wrap"><div class="sec"><div class="okb"><h2 style="color:#14532d">Order placed. Thank you!</h2><p style="font-size:18px;margin:10px 0"><b>'+esc(d.no)+'</b></p><p>Total to pay on delivery: <b>'+rs(d.total)+'</b> (Cash on Delivery)</p><p>We have sent your order details to WhatsApp. Our team will check your order and update you there.</p><a class="btn" target="_blank" rel="noopener" href="https://wa.me/'+WA+'?text='+encodeURIComponent(msg)+'">Message us on WhatsApp</a> &nbsp; <a class="btn o" onclick="go(\\'/track\\')">Track Order</a></div></div>'+fbBox(d.no)+recoRow(0)+'</div>'}
+ var d={};try{d=JSON.parse(sessionStorage.getItem('pvlast')||'{}')}catch(e){}if(!d.no)return pageHome();var pay=d.pay||'cod',paid=pay!=='cod',msg='Hi, I placed order '+d.no+' on your website.';
+ return '<div class="wrap"><div class="sec"><div class="okb"><h2 style="color:#14532d">'+(paid?'Payment received. Thank you!':'Order placed. Thank you!')+'</h2><p style="font-size:18px;margin:10px 0"><b>'+esc(d.no)+'</b></p><p>'+(paid?'Total paid online':'Total to pay on delivery')+': <b>'+rs(d.total)+'</b> ('+esc(shopPayLabel(pay))+')</p><p>We have sent your order details to WhatsApp. Our team will update you there.</p><a class="btn" target="_blank" rel="noopener" href="https://wa.me/'+WA+'?text='+encodeURIComponent(msg)+'">Message us on WhatsApp</a> &nbsp; <a class="btn o" onclick="go(&#39;/track&#39;)">Track Order</a></div></div>'+fbBox(d.no)+recoRow(0)+'</div>'}
 var FBS=0,FBNO='';
 function fbBox(no){FBNO=no;var st='';for(var i=1;i<=5;i++)st+='<span class="fbs" onclick="fbStar('+i+')" style="font-size:34px;cursor:pointer;color:#d1d5db;padding:0 3px">&#9733;</span>';return '<div class="sec" id="fbBox" style="max-width:560px;margin:16px auto 0;text-align:center"><h3 style="margin:0 0 4px">How was your ordering experience?</h3><p class="muted" style="font-size:13px;margin:0 0 6px">Tell us what we should improve. It helps us make the website better.</p><div>'+st+'</div><textarea id="fbTxt" rows="3" maxlength="600" placeholder="What should we improve? (optional)" style="width:100%;margin-top:8px;padding:10px;border:1px solid #ddd;border-radius:10px;font:inherit"></textarea><div id="fbMsg" style="font-size:13px;margin:6px 0"></div><button class="btn" type="button" onclick="fbSend()">Submit feedback</button></div>'}
 function fbStar(n){FBS=n;var a=document.querySelectorAll('.fbs');for(var i=0;i<a.length;i++)a[i].style.color=(i<n)?'#f59e0b':'#d1d5db'}
@@ -30291,7 +30690,7 @@ function trackCard(d){
  var st=['New','Confirmed','Packed','Out for Delivery','Delivered'],ix=st.indexOf(d.status),h='<h3 style="margin-top:16px">'+esc(d.order_no)+'</h3>';
  if(d.status=='Cancelled')h+='<div class="err">This order was cancelled.</div>';else if(d.status=='Undelivered')h+='<div class="err">Delivery attempt was not successful. We will contact you on WhatsApp.</div>';else if(d.status=='RTO')h+='<div class="err">This parcel is being returned to us.</div>';
  else{var lab={New:'Order received',Confirmed:'Confirmed',Packed:'Packed / Dispatched','Out for Delivery':'Out for delivery',Delivered:'Delivered'};h+='<div class="steps">'+st.map(function(s,i){return '<div class="'+(i<=ix?'on':'')+'">'+lab[s]+'</div>'}).join('')+'</div>'}
- h+=d.items.map(function(i){return '<div class="tot"><span>'+esc(i.name)+' ('+esc(i.option)+')</span><span>'+(i.qty>1?'x'+i.qty:'')+'</span></div>'}).join('')+'<div class="tot b"><span>Pay on delivery</span><span>'+rs(d.total)+'</span></div>';
+ h+=d.items.map(function(i){return '<div class="tot"><span>'+esc(i.name)+' ('+esc(i.option)+')</span><span>'+(i.qty>1?'x'+i.qty:'')+'</span></div>'}).join('')+'<div class="tot b"><span>'+((d.payment_method||'cod')==='cod'?'Pay on delivery':'Paid online')+'</span><span>'+rs(d.total)+'</span></div>';
  return h}
 function doTrack(){
  var r=document.getElementById('tres');r.innerHTML='<p>Checking...</p>';
@@ -30326,7 +30725,7 @@ function render(){
  if(!CAT){APPEL.innerHTML='<div class="empty">Loading...</div>';return}
  hit('visit');
  var h=location.hash.replace('#',''),p=h.split('/');var out;
- if(p[1]=='cart'||p[1]=='checkout'||p[1]=='custom'||p[1]=='cu'){location.replace('#/shop');return}
+ if(p[1]=='custom'||p[1]=='cu'||((p[1]=='cart'||p[1]=='checkout')&&!shopEcom())){location.replace('#/shop');return}
  if(p[1]!='cu'&&p[1]!='custom')WAM=0;
  if(h==''||h=='/')out=pageHome();
  else if(p[1]=='shop'){out=pageList('All Products',ALLP());if(PKM){out='<div class="wrap"><div class="pkm">'+WAI+'<div><b>Select a model to order on WhatsApp</b>Tap any frame below, choose your size, then tap Order on WhatsApp.</div></div></div>'+out}}
@@ -30347,10 +30746,10 @@ function render(){
  else if(p[1]=='reviews')out=pageReviews();
  else if(p[1]=='replacement')out=pageRepl();
  else out=pageHome();
- APPEL.innerHTML=out;seoSync(p);if(p[1]=='reviews')rvLoad();if(h==''||h=='/'||p[1]==undefined)rvHome()}
+ APPEL.innerHTML=out;if((p[1]=='cart'||p[1]=='checkout')&&CAT.auth_required&&!SHOP_USER)setTimeout(function(){shopAuthPrompt(function(){render()})},0);seoSync(p);if(p[1]=='reviews')rvLoad();if(h==''||h=='/'||p[1]==undefined)rvHome()}
 window.addEventListener('hashchange',function(){render();PKM=0});window.addEventListener('hashchange',function(){if(location.hash.indexOf('/p/')<0)PXVC='';px('PageView')});
 loadCart();updCount();
-api('/api/shop/catalog').then(function(d){CAT=d;WA=d.whatsapp||WA;if(d.name){var lb=document.getElementById('shopLogoBrand'),fb=document.getElementById('shopFootBrand');if(lb)lb.innerHTML=esc(d.name)+'<small>Official Store</small>';if(fb)fb.textContent=d.name;}pxInit(d.pixel_id);if(WA)document.getElementById('wab').href='https://wa.me/'+WA+'?text='+encodeURIComponent('Hi '+(d.name||'Team')+', I need help. (From website)');if(d.lang!==false){var lb0=document.getElementById('lgb');if(lb0)lb0.classList.add('show');var br0=document.querySelector('.bar');if(br0)br0.classList.add('hl');langInit()}render();startBuyerToast()}).catch(function(e){APPEL.innerHTML='<div class="empty">Shop could not load. Please refresh.</div>'});
+shopAuthLoad();api('/api/shop/catalog').then(function(d){CAT=d;WA=d.whatsapp||WA;shopAccountButton();if(d.name){var lb=document.getElementById('shopLogoBrand'),fb=document.getElementById('shopFootBrand');if(lb)lb.innerHTML=esc(d.name)+'<small>Official Store</small>';if(fb)fb.textContent=d.name;}pxInit(d.pixel_id);if(WA)document.getElementById('wab').href='https://wa.me/'+WA+'?text='+encodeURIComponent('Hi '+(d.name||'Team')+', I need help. (From website)');if(d.lang!==false){var lb0=document.getElementById('lgb');if(lb0)lb0.classList.add('show');var br0=document.querySelector('.bar');if(br0)br0.classList.add('hl');langInit()}render();startBuyerToast()}).catch(function(e){APPEL.innerHTML='<div class="empty">Shop could not load. Please refresh.</div>'});
 if(WA)document.getElementById('wab').href='https://wa.me/'+WA+'?text='+encodeURIComponent('Hi, I need help. (From website)');
 (function(){
  setTimeout(function(){
@@ -30821,6 +31220,7 @@ async function runScheduledForTenant(event, env, ctx) {
   try {
     await ensureSchemaForTenant(env);
     await runDueFollowups(env);
+    try { await runShopCartRecovery(env); } catch (e) { console.log("SHOP_CART_RECOVERY_CRON_ERROR " + String((e && e.message) || e)); }
     try { await runRateRetries(env); } catch (e) { console.log("RATE_RETRY_CRON_ERROR " + String((e && e.message) || e)); }
     try { await runAddrNudges(env); } catch (e) { console.log("ADDR_NUDGE_CRON_ERROR " + String((e && e.message) || e)); }
     try { await runPvmPhotoNudges(env); } catch (e) { console.log("PVM_PHOTO_NUDGE_CRON_ERROR " + String((e && e.message) || e)); }

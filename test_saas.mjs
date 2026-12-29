@@ -447,6 +447,10 @@ const propertyPack = INDUSTRY_PACKS.find(p => p.id === "realestate");
 assert(propertyPack.flow.nodes.some(n => n.config && n.config.var_name === "visit_day"));
 assert(propertyPack.flow.nodes.some(n => n.config && n.config.label === "Site Visit Booked"));
 assert(engSrc.includes("smb_message_echoes") && engSrc.includes("smb_app_state_sync") && engSrc.includes("saveEchoMessage") && engSrc.includes("saveHistoryBatch") && engSrc.includes("is_coexistence"));
+assert(engSrc.includes('label: "Vanthu Ecom Premium"') && engSrc.includes('label: "General"'));
+assert(engSrc.includes("shop_customers") && engSrc.includes("shop_customer_sessions") && engSrc.includes("shop_payment_intents"));
+assert(engSrc.includes("runShopCartRecovery") && engSrc.includes("status='APPROVED'") && engSrc.includes("cart_recover_minutes"));
+assert(engSrc.includes("shopAuthPrompt") && engSrc.includes("shopRazorpayCheckout") && APP.includes("cart_recover_minutes"));
 
 // Mock MASTER_DB to test workerDefault.fetch routes: /bot/data-deletion & /bot/wh
 const mockMasterEnv = {
